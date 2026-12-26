@@ -17,6 +17,7 @@
 *.db-journal
 *.db-wal
 *.db-shm
+server/test-clinic.db*
 *.sqlite
 *.sqlite3
 server/clinic.db
@@ -96,3 +97,12 @@ temp/
 *.temp
 *.docx
 *.pptx
+
+# ---------------------------
+# Audits & AI agent files
+# ---------------------------
+Audit *.md
+PROJECT_CONTEXT.md
+spec/
+tasks/
+.ralph-loop.local.md

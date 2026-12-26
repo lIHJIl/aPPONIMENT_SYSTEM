@@ -1,8 +1,15 @@
-import React from 'react';
-import { Users, Stethoscope, Calendar, Clock, Plus, History, Activity, ChevronRight, User, AlertTriangle, Phone } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Users, Stethoscope, Calendar, Clock, Plus, History, ChevronRight, User, AlertTriangle, Phone } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { format, isToday, parseISO, isFuture } from 'date-fns';
+import { useToast } from '../components/UI/Toast';
+import { format, isToday, parseISO, isFuture, isValid } from 'date-fns';
 import { useNavigate } from 'react-router-dom';
+
+const safeParseDate = (str) => {
+    if (!str) return null;
+    const d = parseISO(str);
+    return isValid(d) ? d : null;
+};
 
 const Dashboard = () => {
     const { userRole } = useApp();
@@ -16,29 +23,44 @@ const Dashboard = () => {
 
 const PatientDashboard = () => {
     const { state, currentUser, dispatch } = useApp();
+    const { addToast } = useToast();
     const navigate = useNavigate();
+    const [confirmCancelId, setConfirmCancelId] = useState(null);
 
-    // Secure fallback: If no user is logged in (e.g., refresh), redirect or show empty state
-    // For now, we assume ProtectedRoute handles this, but we fallback safely
     const currentPatientId = currentUser?.id;
     const patientName = currentUser?.name || 'Patient';
 
-    const myAppointments = state.appointments
-        .filter(apt => apt.patientId === currentPatientId)
-        .sort((a, b) => new Date(a.date) - new Date(b.date));
+    const myAppointments = useMemo(() => (
+        state.appointments
+            .filter(apt => apt.patientId === currentPatientId)
+            .sort((a, b) => new Date(a.date) - new Date(b.date))
+    ), [state.appointments, currentPatientId]);
 
-    const pendingChanges = myAppointments.filter(apt => apt.change_status === 'pending_patient_response');
-    const upcomingAppointment = myAppointments.find(apt => isFuture(parseISO(apt.date)) && apt.status !== 'Cancelled');
+    const pendingChanges = useMemo(() => myAppointments.filter(apt => apt.change_status === 'pending_patient_response'), [myAppointments]);
+    const upcomingAppointment = useMemo(() => myAppointments.find(apt => {
+        const d = safeParseDate(apt.date);
+        return d && isFuture(d) && apt.status !== 'Cancelled';
+    }), [myAppointments]);
 
     const getDoctorName = (id) => state.doctors.find(d => d.id === id)?.name || 'Unknown Doctor';
 
     const handleAcknowledge = async (id) => {
-        await dispatch({ type: 'ACKNOWLEDGE_APPOINTMENT', payload: { id } });
+        try {
+            await dispatch({ type: 'ACKNOWLEDGE_APPOINTMENT', payload: { id } });
+            addToast('Appointment update acknowledged.', 'success');
+        } catch (err) {
+            addToast(err.message || 'Failed to acknowledge update.', 'error');
+        }
     };
 
     const handlePatientCancel = async (id) => {
-        if (!window.confirm('Cancel this appointment? If paid, a refund request will be sent to clinic admin.')) return;
-        await dispatch({ type: 'PATIENT_CANCEL_APPOINTMENT', payload: { id } });
+        try {
+            await dispatch({ type: 'PATIENT_CANCEL_APPOINTMENT', payload: { id } });
+            setConfirmCancelId(null);
+            addToast('Appointment cancelled.', 'info');
+        } catch (err) {
+            addToast(err.message || 'Failed to cancel appointment.', 'error');
+        }
     };
 
     return (
@@ -126,18 +148,35 @@ const PatientDashboard = () => {
                                         {apt.change_reason ? ` Reason: ${apt.change_reason}` : ''}
                                     </p>
                                 </div>
-                                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                                    <button className="btn btn-primary" onClick={() => handleAcknowledge(apt.id)} style={{ padding: '0.45rem 0.9rem', fontSize: '0.85rem' }}>
+                                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                                    <button type="button" className="btn btn-primary" onClick={() => handleAcknowledge(apt.id)} style={{ padding: '0.45rem 0.9rem', fontSize: '0.85rem' }}>
                                         {apt.status === 'Cancelled' ? 'Acknowledge' : 'Accept New Time'}
                                     </button>
                                     {apt.status !== 'Cancelled' && (
-                                        <button
-                                            className="btn btn-outline"
-                                            onClick={() => handlePatientCancel(apt.id)}
-                                            style={{ padding: '0.45rem 0.9rem', fontSize: '0.85rem', borderColor: 'hsl(var(--danger))', color: 'hsl(var(--danger))' }}
-                                        >
-                                            Cancel{apt.amount_paid > 0 ? ' & Request Refund' : ''}
-                                        </button>
+                                        confirmCancelId === apt.id ? (
+                                            <>
+                                                <button
+                                                    type="button"
+                                                    className="btn"
+                                                    onClick={() => handlePatientCancel(apt.id)}
+                                                    style={{ padding: '0.45rem 0.9rem', fontSize: '0.85rem', background: 'hsl(var(--danger))', color: 'white' }}
+                                                >
+                                                    Confirm Cancel
+                                                </button>
+                                                <button type="button" className="btn btn-outline" onClick={() => setConfirmCancelId(null)} style={{ padding: '0.45rem 0.75rem', fontSize: '0.85rem' }}>
+                                                    Keep
+                                                </button>
+                                            </>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                className="btn btn-outline"
+                                                onClick={() => setConfirmCancelId(apt.id)}
+                                                style={{ padding: '0.45rem 0.9rem', fontSize: '0.85rem', borderColor: 'hsl(var(--danger))', color: 'hsl(var(--danger))' }}
+                                            >
+                                                Cancel{apt.amount_paid > 0 ? ' & Request Refund' : ''}
+                                            </button>
+                                        )
                                     )}
                                 </div>
                             </div>
@@ -223,10 +262,10 @@ const PatientDashboard = () => {
                     <div className="card">
                         <h3 style={{ fontSize: '1.25rem', fontWeight: 700, marginBottom: '1rem' }}>Quick Actions</h3>
                         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: '1rem' }}>
-                            <QuickActionCard icon={User} label="My Profile" onClick={() => { }} />
-                            <QuickActionCard icon={Activity} label="Lab Results" onClick={() => { }} />
+                            <QuickActionCard icon={Calendar} label="Book Visit" onClick={() => navigate('/appointments')} />
                             <QuickActionCard icon={History} label="Past Visits" onClick={() => navigate('/appointments')} />
                             <QuickActionCard icon={Stethoscope} label="Find Doctor" onClick={() => navigate('/doctors')} />
+                            <QuickActionCard icon={User} label="My Account" onClick={() => addToast(`Signed in as ${patientName}`, 'info')} />
                         </div>
                     </div>
                 </div>
@@ -237,18 +276,24 @@ const PatientDashboard = () => {
 
 const StaffDashboard = () => {
     const { state } = useApp();
+    const navigate = useNavigate();
+
+    const todaysAppointments = useMemo(() => (
+        state.appointments
+            .filter(apt => {
+                const d = safeParseDate(apt.date);
+                return d && isToday(d);
+            })
+            .sort((a, b) => new Date(a.date) - new Date(b.date))
+    ), [state.appointments]);
 
     const stats = [
         { label: 'Total Doctors', value: state.doctors.length, icon: Stethoscope, color: '217 91% 60%' },
         { label: 'Total Patients', value: state.patients.length, icon: Users, color: '262 83% 58%' },
-        { label: 'Appointments Today', value: state.appointments.filter(apt => isToday(parseISO(apt.date))).length, icon: Calendar, color: '35 90% 60%' },
+        { label: 'Appointments Today', value: todaysAppointments.length, icon: Calendar, color: '35 90% 60%' },
     ];
 
-    const todaysAppointments = state.appointments
-        .filter(apt => isToday(parseISO(apt.date)))
-        .sort((a, b) => new Date(a.date) - new Date(b.date));
-
-    const unacknowledgedChanges = state.appointments.filter(apt => apt.change_status === 'pending_patient_response');
+    const unacknowledgedChanges = useMemo(() => state.appointments.filter(apt => apt.change_status === 'pending_patient_response'), [state.appointments]);
 
     const getDoctorName = (id) => state.doctors.find(d => d.id === id)?.name || 'Unknown';
     const getPatient = (id) => state.patients.find(p => p.id === id);
@@ -322,7 +367,7 @@ const StaffDashboard = () => {
                 <div className="card">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1.5rem' }}>
                         <h2 style={{ fontSize: '1.25rem', fontWeight: 700 }}>Today's Schedule</h2>
-                        <button className="btn btn-outline" style={{ padding: '0.5rem 1rem', fontSize: '0.875rem' }}>View All</button>
+                        <button type="button" onClick={() => navigate('/appointments')} className="btn btn-outline" style={{ padding: '0.5rem 1rem', fontSize: '0.875rem' }}>View All</button>
                     </div>
 
                     {todaysAppointments.length > 0 ? (
@@ -375,9 +420,9 @@ const StaffDashboard = () => {
                 <div className="card" style={{ height: 'fit-content' }}>
                     <h3 style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '1rem' }}>Quick Actions</h3>
                     <div style={{ display: 'grid', gap: '0.75rem' }}>
-                        <StaffActionRow icon={Plus} label="New Appointment" />
-                        <StaffActionRow icon={User} label="Register Patient" />
-                        <StaffActionRow icon={Stethoscope} label="Manage Doctors" />
+                        <StaffActionRow icon={Plus} label="New Appointment" onClick={() => navigate('/appointments')} />
+                        <StaffActionRow icon={User} label="Register Patient" onClick={() => navigate('/patients')} />
+                        <StaffActionRow icon={Stethoscope} label="Manage Doctors" onClick={() => navigate('/doctors')} />
                     </div>
                 </div>
             </div>
@@ -387,17 +432,20 @@ const StaffDashboard = () => {
 
 // Helper Components
 
-const QuickActionCard = ({ icon: Icon, label, onClick }) => (
-    <div
+const QuickActionCard = ({ icon: IconComponent, label, onClick }) => (
+    <button
+        type="button"
         onClick={onClick}
         style={{
+            width: '100%',
             padding: '1.5rem',
             background: 'hsl(var(--background))',
             borderRadius: '12px',
             cursor: 'pointer',
             textAlign: 'center',
             transition: 'all 0.2s ease',
-            border: '1px solid transparent'
+            border: '1px solid transparent',
+            color: 'hsl(var(--text-main))'
         }}
         onMouseEnter={(e) => {
             e.currentTarget.style.transform = 'translateY(-2px)';
@@ -419,31 +467,34 @@ const QuickActionCard = ({ icon: Icon, label, onClick }) => (
             marginBottom: '0.75rem',
             boxShadow: 'var(--shadow-sm)'
         }}>
-            <Icon size={24} />
+            <IconComponent size={24} />
         </div>
         <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>{label}</div>
-    </div>
+    </button>
 );
 
-const StaffActionRow = ({ icon: Icon, label }) => (
-    <button style={{
-        width: '100%',
-        padding: '0.75rem 1rem',
-        display: 'flex',
-        alignItems: 'center',
-        gap: '0.75rem',
-        background: 'hsl(var(--background))',
-        border: 'none',
-        borderRadius: '8px',
-        fontWeight: 600,
-        color: 'hsl(var(--text-main))',
-        cursor: 'pointer',
-        transition: 'background 0.2s'
-    }}
+const StaffActionRow = ({ icon: IconComponent, label, onClick }) => (
+    <button
+        type="button"
+        onClick={onClick}
+        style={{
+            width: '100%',
+            padding: '0.75rem 1rem',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '0.75rem',
+            background: 'hsl(var(--background))',
+            border: 'none',
+            borderRadius: '8px',
+            fontWeight: 600,
+            color: 'hsl(var(--text-main))',
+            cursor: 'pointer',
+            transition: 'background 0.2s'
+        }}
         onMouseEnter={(e) => e.currentTarget.style.background = 'hsl(var(--primary-light))'}
         onMouseLeave={(e) => e.currentTarget.style.background = 'hsl(var(--background))'}
     >
-        <Icon size={18} />
+        <IconComponent size={18} />
         {label}
         <ChevronRight size={16} style={{ marginLeft: 'auto', opacity: 0.5 }} />
     </button>
@@ -452,6 +503,7 @@ const StaffActionRow = ({ icon: Icon, label }) => (
 const StatusBadge = ({ status }) => {
     const styles = {
         Pending: { bg: '#fef3c7', text: '#d97706' },
+        Confirmed: { bg: '#dcfce7', text: '#16a34a' },
         Completed: { bg: '#dcfce7', text: '#16a34a' },
         Cancelled: { bg: '#fee2e2', text: '#dc2626' }
     };

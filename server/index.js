@@ -1,9 +1,8 @@
-require('dotenv').config();
+require('dotenv').config({ path: require('path').resolve(__dirname, '.env') });
 const express = require('express');
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
 const cors = require('cors');
 const helmet = require('helmet');
-const { v4: uuidv4 } = require('uuid');
 const db = require('./db');
 const crypto = require('crypto');
 const rateLimit = require('express-rate-limit');
@@ -12,12 +11,25 @@ const jwt = require('jsonwebtoken');
 const morgan = require('morgan');
 const { sendAppointmentEmail } = require('./services/mailer');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'aPPONIMENT_SYSTEM_SUPER_SECRET';
+const uuidv4 = () => crypto.randomUUID();
+
+if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
+    throw new Error('JWT_SECRET environment variable must be set in production.');
+}
+const JWT_SECRET = process.env.JWT_SECRET || 'dev_only_medicare_secret_change_in_prod';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-const paymentLimiter = rateLimit({ windowMs: 60 * 1000, max: 10 });
+const paymentLimiter = rateLimit({ windowMs: 60 * 1000, max: 15, standardHeaders: true, legacyHeaders: false });
+const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false, message: { error: 'Too many login attempts. Please try again later.' } });
+
+const serverError = (res, err) => {
+    console.error('[Server Error]', err?.message || err);
+    return res.status(500).json({
+        error: process.env.NODE_ENV === 'production' ? 'An unexpected error occurred.' : (err?.message || 'Internal error')
+    });
+};
 
 const requireAuth = (req, res, next) => {
     const authHeader = req.headers.authorization;
@@ -55,36 +67,17 @@ app.post('/api/payments/webhook', express.raw({ type: 'application/json' }), asy
 
     if (event.type === 'payment_intent.succeeded') {
         const paymentIntent = event.data.object;
-        const { appointment_id, user_id, payment_type, new_date } = paymentIntent.metadata;
+        const { appointment_id, payment_type, new_date } = paymentIntent.metadata;
         const amount = paymentIntent.amount_received;
 
-        db.serialize(() => {
-            db.run(`UPDATE payments SET status = 'succeeded', stripe_charge_id = ? WHERE stripe_payment_intent_id = ?`,
-                [paymentIntent.latest_charge, paymentIntent.id]);
-
-            if (payment_type === 'reschedule_fee' && new_date) {
-                completeRescheduleWithFee(appointment_id, new_date);
-            } else {
-                db.get(`SELECT total_fee, amount_paid, payment_status FROM appointments WHERE id = ?`, [appointment_id], (err, row) => {
-                    if (row) {
-                        const newAmountPaid = row.amount_paid + (amount / 100);
-                        let newPaymentStatus = row.payment_status;
-                        let newBookingStatus = 'confirmed';
-
-                        if (payment_type === 'full' || newAmountPaid >= row.total_fee) {
-                            newPaymentStatus = 'paid';
-                        } else if (payment_type === 'partial') {
-                            newPaymentStatus = 'partial';
-                        }
-
-                        db.run(`UPDATE appointments SET amount_paid = ?, payment_status = ?, booking_status = ? WHERE id = ?`,
-                            [newAmountPaid, newPaymentStatus, newBookingStatus, appointment_id]);
-                    }
-                });
-
-                db.run(`DELETE FROM slot_holds WHERE appointment_id = ?`, [appointment_id]);
-            }
-        });
+        applyPaymentSuccess({
+            appointmentId: appointment_id,
+            paymentIntentId: paymentIntent.id,
+            chargeId: paymentIntent.latest_charge,
+            amountCents: amount,
+            paymentType: payment_type,
+            newDate: new_date
+        }).catch((err) => console.error('[Webhook] Payment processing error:', err.message));
     } else if (event.type === 'payment_intent.payment_failed') {
         const paymentIntent = event.data.object;
         db.run(`UPDATE payments SET status = 'failed' WHERE stripe_payment_intent_id = ?`, [paymentIntent.id]);
@@ -134,45 +127,101 @@ const createNotificationAndEmail = ({ userId, appointmentId, type, title, messag
     });
 };
 
-const completeRescheduleWithFee = (appointmentId, newDate) => {
-    db.get(`SELECT * FROM appointments WHERE id = ?`, [appointmentId], (err, apt) => {
-        if (err || !apt || apt.date === newDate) return;
-        const nowIso = new Date().toISOString();
-        db.run(
-            `UPDATE appointments SET previous_date = ?, date = ?, changed_by = 'patient', change_status = 'acknowledged', acknowledged_at = ?, is_urgent = 0 WHERE id = ?`,
-            [apt.date, newDate, nowIso, appointmentId],
-            () => {
-                db.run(`DELETE FROM slot_holds WHERE appointment_id = ?`, [appointmentId]);
-                createNotificationAndEmail({
-                    userId: apt.patientId,
-                    appointmentId,
-                    type: 'rescheduled',
-                    title: 'Appointment Rescheduled',
-                    message: `Your appointment has been rescheduled from ${formatDisplayDate(apt.date)} to ${formatDisplayDate(newDate)} (rescheduling fee paid).`,
-                    isUrgent: 0
-                });
-            }
-        );
+const applyPaymentSuccess = ({ appointmentId, paymentIntentId, chargeId, amountCents, paymentType, newDate }) => {
+    return new Promise((resolve, reject) => {
+        db.serialize(() => {
+            db.run('BEGIN IMMEDIATE', (err) => {
+                if (err) return reject(err);
+
+                db.run(
+                    `UPDATE payments SET status = 'succeeded', stripe_charge_id = ?, updated_at = datetime('now')
+                     WHERE stripe_payment_intent_id = ? AND status != 'succeeded'`,
+                    [chargeId || null, paymentIntentId],
+                    function (err) {
+                        if (err) { db.run('ROLLBACK'); return reject(err); }
+                        // Idempotency guard: already processed
+                        if (this.changes === 0) {
+                            return db.run('COMMIT', () => resolve({ alreadyProcessed: true }));
+                        }
+
+                        if (paymentType === 'reschedule_fee' && newDate) {
+                            db.get(`SELECT * FROM appointments WHERE id = ?`, [appointmentId], (err, apt) => {
+                                if (err || !apt) { db.run('ROLLBACK'); return reject(err || new Error('Appointment not found')); }
+                                const nowIso = new Date().toISOString();
+                                db.run(
+                                    `UPDATE appointments SET previous_date = ?, date = ?, changed_by = 'patient', change_status = 'acknowledged', acknowledged_at = ?, is_urgent = 0 WHERE id = ?`,
+                                    [apt.date, newDate, nowIso, appointmentId],
+                                    (err) => {
+                                        if (err) { db.run('ROLLBACK'); return reject(err); }
+                                        db.run(`DELETE FROM slot_holds WHERE appointment_id = ?`, [appointmentId], () => {
+                                            db.run('COMMIT', (cErr) => {
+                                                if (cErr) return reject(cErr);
+                                                createNotificationAndEmail({
+                                                    userId: apt.patientId,
+                                                    appointmentId,
+                                                    type: 'rescheduled',
+                                                    title: 'Appointment Rescheduled',
+                                                    message: `Your appointment has been rescheduled from ${formatDisplayDate(apt.date)} to ${formatDisplayDate(newDate)} (rescheduling fee paid).`,
+                                                    isUrgent: 0
+                                                });
+                                                resolve({ rescheduled: true, newDate });
+                                            });
+                                        });
+                                    }
+                                );
+                            });
+                        } else {
+                            db.get(`SELECT total_fee, amount_paid, payment_status FROM appointments WHERE id = ?`, [appointmentId], (err, row) => {
+                                if (err || !row) { db.run('ROLLBACK'); return reject(err || new Error('Appointment not found')); }
+                                const newAmountPaid = Math.round((row.amount_paid + (amountCents / 100)) * 100) / 100;
+                                let newPaymentStatus = row.payment_status;
+                                if (paymentType === 'full' || paymentType === 'remainder' || newAmountPaid >= row.total_fee) {
+                                    newPaymentStatus = 'paid';
+                                } else if (paymentType === 'partial') {
+                                    newPaymentStatus = 'partial';
+                                }
+
+                                db.run(
+                                    `UPDATE appointments SET amount_paid = ?, payment_status = ?, booking_status = 'confirmed' WHERE id = ?`,
+                                    [newAmountPaid, newPaymentStatus, appointmentId],
+                                    (err) => {
+                                        if (err) { db.run('ROLLBACK'); return reject(err); }
+                                        db.run(`DELETE FROM slot_holds WHERE appointment_id = ?`, [appointmentId], () => {
+                                            db.run('COMMIT', (cErr) => {
+                                                if (cErr) return reject(cErr);
+                                                resolve({ confirmed: true, amount_paid: newAmountPaid, payment_status: newPaymentStatus });
+                                            });
+                                        });
+                                    }
+                                );
+                            });
+                        }
+                    }
+                );
+            });
+        });
     });
 };
 
-// --- Security Helpers ---
 const hashPassword = (password) => {
     return new Promise((resolve, reject) => {
         const salt = crypto.randomBytes(16).toString('hex');
         crypto.scrypt(password, salt, 64, (err, derivedKey) => {
-            if (err) reject(err);
-            resolve(salt + ":" + derivedKey.toString('hex'));
+            if (err) return reject(err);
+            resolve(`${salt}:${derivedKey.toString('hex')}`);
         });
     });
 };
 
 const verifyPassword = (password, hash) => {
     return new Promise((resolve, reject) => {
+        if (!password || !hash || !hash.includes(':')) return resolve(false);
         const [salt, key] = hash.split(':');
         crypto.scrypt(password, salt, 64, (err, derivedKey) => {
-            if (err) reject(err);
-            resolve(key === derivedKey.toString('hex'));
+            if (err) return reject(err);
+            const keyBuf = Buffer.from(key, 'hex');
+            if (keyBuf.length !== derivedKey.length) return resolve(false);
+            resolve(crypto.timingSafeEqual(keyBuf, derivedKey));
         });
     });
 };
@@ -223,140 +272,191 @@ app.delete('/api/doctors/:id', requireAuth, requireAdmin, (req, res) => {
 });
 
 // --- Patients API ---
-app.get('/api/patients', (req, res) => {
+app.get('/api/patients', requireAuth, requireAdmin, (req, res) => {
     db.all("SELECT * FROM patients", [], (err, rows) => {
-        if (err) return res.status(500).json({ error: err.message });
-        // Don't send passwords
-        const safeRows = rows.map(({ password, ...rest }) => rest);
+        if (err) return serverError(res, err);
+        const safeRows = rows.map(({ password: _p, ...rest }) => rest);
         res.json(safeRows);
     });
 });
 
 app.post('/api/patients', async (req, res) => {
     const { name, age, phone, history, email, password } = req.body;
+    if (!name || typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: 'Patient name is required.' });
+    }
+
+    let isAdminCaller = false;
+    const authHeader = req.headers.authorization;
+    if (authHeader) {
+        try {
+            const decoded = jwt.verify(authHeader.split(' ')[1], JWT_SECRET);
+            isAdminCaller = decoded?.role === 'admin';
+        } catch { /* treat as public signup */ }
+    }
+
+    if (!isAdminCaller && (!password || String(password).length < 6)) {
+        return res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    }
+
     const id = uuidv4();
+    const rawPassword = password ? String(password) : crypto.randomBytes(12).toString('hex');
 
     try {
-        const hashedPassword = await hashPassword(password || 'password123'); // Fallback if missing
+        const hashedPassword = await hashPassword(rawPassword);
 
         db.run(`INSERT INTO patients (id, name, age, phone, history, email, password) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-            [id, name, age, phone, history, email, hashedPassword],
+            [id, name.trim(), age, phone, history, email, hashedPassword],
             function (err) {
-                if (err) return res.status(500).json({ error: err.message });
-                res.json({ id, name, age, phone, history, email });
+                if (err) return serverError(res, err);
+                res.json({ id, name: name.trim(), age, phone, history, email });
             }
         );
     } catch (e) {
-        res.status(500).json({ error: "Password hashing failed" });
+        return serverError(res, e);
     }
 });
 
-app.put('/api/patients/:id', (req, res) => {
+app.put('/api/patients/:id', requireAuth, (req, res) => {
+    if (req.user.role !== 'admin' && req.user.id !== req.params.id) {
+        return res.status(403).json({ error: 'Forbidden' });
+    }
     const { name, age, phone, history, email } = req.body;
+    if (!name || typeof name !== 'string' || !name.trim()) {
+        return res.status(400).json({ error: 'Patient name is required.' });
+    }
     db.run(`UPDATE patients SET name = ?, age = ?, phone = ?, history = ?, email = ? WHERE id = ?`,
-        [name, age, phone, history, email, req.params.id],
+        [name.trim(), age, phone, history, email, req.params.id],
         function (err) {
-            if (err) return res.status(500).json({ error: err.message });
-            res.json({ id: req.params.id, name, age, phone, history, email });
+            if (err) return serverError(res, err);
+            res.json({ id: req.params.id, name: name.trim(), age, phone, history, email });
         }
     );
 });
 
 app.delete('/api/patients/:id', requireAuth, requireAdmin, (req, res) => {
-    // Cascade delete appointments
-    db.run("DELETE FROM appointments WHERE patientId = ?", [req.params.id], (err) => {
+    db.run("DELETE FROM appointments WHERE patientId = ?", [req.params.id], () => {
         db.run("DELETE FROM patients WHERE id = ?", req.params.id, function (err) {
-            if (err) return res.status(500).json({ error: err.message });
+            if (err) return serverError(res, err);
             res.json({ message: "Deleted" });
         });
     });
 });
 
 // --- Auth API ---
-app.post('/api/login/patient', (req, res) => {
+app.post('/api/login/patient', authLimiter, (req, res) => {
     const { email, password } = req.body;
+    if (!email || !password) {
+        return res.status(400).json({ error: 'Email/phone and password are required.' });
+    }
     db.get("SELECT * FROM patients WHERE email = ? OR phone = ?", [email, email], async (err, row) => {
-        if (err) return res.status(500).json({ error: err.message });
-        if (!row) return res.status(401).json({ error: "Patient not found" });
+        if (err) return serverError(res, err);
+        if (!row) return res.status(401).json({ error: "Invalid credentials" });
 
         if (!row.password) {
-            // Unmigrated legacy account - this shouldn't happen after migration script but good safety
             return res.status(401).json({ error: "Account needs migration. Contact admin." });
         }
 
         try {
             const isValid = await verifyPassword(password, row.password);
             if (isValid) {
-                const { password, ...safeUser } = row;
+                const { password: _p, ...safeUser } = row;
                 const token = jwt.sign({ id: row.id, role: 'patient' }, JWT_SECRET, { expiresIn: '7d' });
                 res.json({ success: true, user: safeUser, token });
             } else {
                 res.status(401).json({ error: "Invalid credentials" });
             }
         } catch (e) {
-            res.status(500).json({ error: "Verification error" });
+            return serverError(res, e);
         }
     });
 });
 
 // --- Appointments API ---
-app.get('/api/appointments', (req, res) => {
-    db.all("SELECT * FROM appointments", [], (err, rows) => {
-        if (err) return res.status(500).json({ error: err.message });
+app.get('/api/appointments', requireAuth, (req, res) => {
+    const sql = req.user.role === 'admin'
+        ? "SELECT * FROM appointments"
+        : "SELECT * FROM appointments WHERE patientId = ?";
+    const params = req.user.role === 'admin' ? [] : [req.user.id];
+
+    db.all(sql, params, (err, rows) => {
+        if (err) return serverError(res, err);
         res.json(rows);
     });
 });
 
 app.post('/api/appointments', requireAuth, (req, res) => {
-    const { doctorId, patientId, date, reason } = req.body;
+    const { doctorId, reason, date } = req.body;
+    const patientId = req.user.role === 'admin' ? req.body.patientId : req.user.id;
 
     if (!doctorId || !patientId || !date) {
         return res.status(400).json({ error: 'doctorId, patientId, and date are required.' });
     }
 
-    if (isNaN(new Date(date).getTime())) {
+    const parsedDate = new Date(date);
+    if (isNaN(parsedDate.getTime())) {
         return res.status(400).json({ error: 'Invalid date format.' });
+    }
+    if (parsedDate.getTime() < Date.now() - 60000) {
+        return res.status(400).json({ error: 'Cannot book appointments in the past.' });
     }
 
     db.serialize(() => {
         db.run("BEGIN IMMEDIATE", (err) => {
             if (err) return res.status(500).json({ error: 'System busy, please try again.' });
-            
-            db.get("SELECT * FROM appointments WHERE doctorId = ? AND date = ? AND status != 'Cancelled'", [doctorId, date], (err, row) => {
-                if (err) { db.run("ROLLBACK"); return res.status(500).json({ error: err.message }); }
-                if (row) { db.run("ROLLBACK"); return res.status(409).json({ error: "This slot is already booked." }); }
 
-                db.get("SELECT defaultConsultationFee FROM settings WHERE id = 1", (err, settingsRow) => {
-                    const fallbackFee = settingsRow && settingsRow.defaultConsultationFee != null ? settingsRow.defaultConsultationFee : 50.0;
-                    
-                    db.get("SELECT consultation_fee FROM doctors WHERE id = ?", [doctorId], (err, doctor) => {
-                        if (err) { db.run("ROLLBACK"); return res.status(500).json({ error: err.message }); }
-                        const totalFee = doctor && doctor.consultation_fee != null ? doctor.consultation_fee : fallbackFee;
+            db.get("SELECT defaultConsultationFee, slotDuration FROM settings WHERE id = 1", (err, settingsRow) => {
+                if (err) { db.run("ROLLBACK"); return serverError(res, err); }
+                const slotDurationMs = (settingsRow?.slotDuration || 30) * 60 * 1000;
+                const targetMs = parsedDate.getTime();
+                const nowIso = new Date().toISOString();
 
-                        const id = uuidv4();
-                        const createdAt = new Date().toISOString();
-                        const expiresAt = new Date(Date.now() + 10 * 60000).toISOString();
-                        const status = 'Pending';
+                db.all("SELECT date FROM appointments WHERE doctorId = ? AND status != 'Cancelled'", [doctorId], (err, existingRows) => {
+                    if (err) { db.run("ROLLBACK"); return serverError(res, err); }
+                    const hasAptConflict = existingRows.some(r => Math.abs(new Date(r.date).getTime() - targetMs) < slotDurationMs);
+                    if (hasAptConflict) { db.run("ROLLBACK"); return res.status(409).json({ error: "This slot is already booked." }); }
 
-                        db.run(`INSERT INTO appointments (id, doctorId, patientId, date, reason, status, createdAt, booking_status, payment_status, total_fee, amount_paid) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_payment', 'unpaid', ?, 0.0)`,
-                            [id, doctorId, patientId, date, reason, status, createdAt, totalFee],
-                            function (err) {
-                                if (err) { db.run("ROLLBACK"); return res.status(500).json({ error: err.message }); }
-                                
-                                const holdId = uuidv4();
-                                db.run(`INSERT INTO slot_holds (id, appointment_id, user_id, expires_at) VALUES (?, ?, ?, ?)`,
-                                    [holdId, id, patientId, expiresAt],
-                                    (err) => {
-                                        if (err) { db.run("ROLLBACK"); return res.status(500).json({ error: err.message }); }
-                                        db.run("COMMIT", (err) => {
-                                            if (err) { db.run("ROLLBACK"); return res.status(500).json({ error: err.message }); }
-                                            res.json({ id, doctorId, patientId, date, reason, status, createdAt, total_fee: totalFee });
-                                        });
+                    db.all(
+                        `SELECT sh.pending_new_date FROM slot_holds sh
+                         JOIN appointments a ON a.id = sh.appointment_id
+                         WHERE a.doctorId = ? AND sh.expires_at > ? AND sh.pending_new_date IS NOT NULL`,
+                        [doctorId, nowIso],
+                        (err, holdRows) => {
+                            if (err) { db.run("ROLLBACK"); return serverError(res, err); }
+                            const hasHoldConflict = holdRows.some(h => Math.abs(new Date(h.pending_new_date).getTime() - targetMs) < slotDurationMs);
+                            if (hasHoldConflict) { db.run("ROLLBACK"); return res.status(409).json({ error: "This slot is currently held by another patient." }); }
+
+                            const fallbackFee = settingsRow?.defaultConsultationFee ?? 50.0;
+                            db.get("SELECT consultation_fee FROM doctors WHERE id = ?", [doctorId], (err, doctor) => {
+                                if (err) { db.run("ROLLBACK"); return serverError(res, err); }
+                                const totalFee = doctor && doctor.consultation_fee != null ? doctor.consultation_fee : fallbackFee;
+
+                                const id = uuidv4();
+                                const createdAt = new Date().toISOString();
+                                const expiresAt = new Date(Date.now() + 10 * 60000).toISOString();
+                                const status = 'Pending';
+
+                                db.run(`INSERT INTO appointments (id, doctorId, patientId, date, reason, status, createdAt, booking_status, payment_status, total_fee, amount_paid) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_payment', 'unpaid', ?, 0.0)`,
+                                    [id, doctorId, patientId, date, reason, status, createdAt, totalFee],
+                                    function (err) {
+                                        if (err) { db.run("ROLLBACK"); return serverError(res, err); }
+
+                                        const holdId = uuidv4();
+                                        db.run(`INSERT INTO slot_holds (id, appointment_id, user_id, expires_at) VALUES (?, ?, ?, ?)`,
+                                            [holdId, id, patientId, expiresAt],
+                                            (err) => {
+                                                if (err) { db.run("ROLLBACK"); return serverError(res, err); }
+                                                db.run("COMMIT", (err) => {
+                                                    if (err) { db.run("ROLLBACK"); return serverError(res, err); }
+                                                    res.json({ id, doctorId, patientId, date, reason, status, createdAt, total_fee: totalFee, booking_status: 'pending_payment', payment_status: 'unpaid', amount_paid: 0 });
+                                                });
+                                            }
+                                        );
                                     }
                                 );
-                            }
-                        );
-                    });
+                            });
+                        }
+                    );
                 });
             });
         });
@@ -366,11 +466,14 @@ app.post('/api/appointments', requireAuth, (req, res) => {
 app.use('/api/payments', paymentLimiter);
 
 app.post('/api/payments/create-intent', requireAuth, (req, res) => {
-    const { appointment_id, payment_type, amount, user_id } = req.body;
+    const { appointment_id, payment_type, amount } = req.body;
+    const userId = req.user.id;
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
+    if (!Number.isInteger(amount) || amount <= 0) {
+        return res.status(400).json({ error: "Invalid integer payment amount." });
+    }
 
-    if (!user_id) return res.status(401).json({ error: "Unauthorized" });
-
-    db.get("SELECT * FROM appointments WHERE id = ? AND patientId = ?", [appointment_id, user_id], async (err, appointment) => {
+    db.get("SELECT * FROM appointments WHERE id = ? AND patientId = ?", [appointment_id, userId], async (err, appointment) => {
         if (err || !appointment) return res.status(404).json({ error: "Appointment not found." });
 
         if (appointment.booking_status !== 'pending_payment') {
@@ -378,8 +481,8 @@ app.post('/api/payments/create-intent', requireAuth, (req, res) => {
         }
 
         db.get("SELECT * FROM slot_holds WHERE appointment_id = ?", [appointment_id], async (err, hold) => {
-            if (err) return res.status(500).json({ error: err.message });
-            
+            if (err) return serverError(res, err);
+
             if (!hold || new Date() > new Date(hold.expires_at)) {
                 return res.status(410).json({ error: "Payment window expired. Please rebook." });
             }
@@ -388,40 +491,42 @@ app.post('/api/payments/create-intent', requireAuth, (req, res) => {
             if (payment_type === 'full' && amount !== totalCents) {
                 return res.status(400).json({ error: "Amount must be in full." });
             } else if (payment_type === 'partial') {
-                const minCents = Math.round(appointment.total_fee * 20); // 20%
+                const minCents = Math.round(appointment.total_fee * 20);
                 if (amount < minCents || amount >= totalCents) {
                     return res.status(400).json({ error: "Invalid partial payment amount." });
                 }
+            } else if (payment_type !== 'full') {
+                return res.status(400).json({ error: "Invalid payment_type." });
             }
 
             try {
-                const paymentIntent = await stripe.paymentIntents.create({
-                    amount: amount,
-                    currency: 'inr',
-                    metadata: { appointment_id, user_id, payment_type }
-                });
-
                 const paymentId = uuidv4();
+                const paymentIntent = await stripe.paymentIntents.create({
+                    amount,
+                    currency: 'inr',
+                    metadata: { appointment_id, user_id: userId, payment_type }
+                }, { idempotencyKey: `apt_${appointment_id}_${payment_type}_${amount}` });
+
                 db.run(`INSERT INTO payments (id, appointment_id, user_id, stripe_payment_intent_id, amount, payment_type) VALUES (?, ?, ?, ?, ?, ?)`,
-                    [paymentId, appointment_id, user_id, paymentIntent.id, amount / 100, payment_type],
+                    [paymentId, appointment_id, userId, paymentIntent.id, amount / 100, payment_type],
                     (err) => {
-                        if (err) return res.status(500).json({ error: err.message });
+                        if (err) return serverError(res, err);
                         res.json({ client_secret: paymentIntent.client_secret, payment_id: paymentId });
                     }
                 );
             } catch (e) {
-                res.status(500).json({ error: e.message });
+                return serverError(res, e);
             }
         });
     });
 });
 
 app.post('/api/payments/pay-remainder', requireAuth, (req, res) => {
-    const { appointment_id, user_id } = req.body;
+    const { appointment_id } = req.body;
+    const userId = req.user.id;
+    if (!userId) return res.status(401).json({ error: "Unauthorized" });
 
-    if (!user_id) return res.status(401).json({ error: "Unauthorized" });
-
-    db.get("SELECT * FROM appointments WHERE id = ? AND patientId = ?", [appointment_id, user_id], async (err, appointment) => {
+    db.get("SELECT * FROM appointments WHERE id = ? AND patientId = ?", [appointment_id, userId], async (err, appointment) => {
         if (err || !appointment) return res.status(404).json({ error: "Appointment not found." });
 
         if (appointment.payment_status !== 'partial') {
@@ -437,19 +542,135 @@ app.post('/api/payments/pay-remainder', requireAuth, (req, res) => {
             const paymentIntent = await stripe.paymentIntents.create({
                 amount: balanceDueCents,
                 currency: 'inr',
-                metadata: { appointment_id, user_id, payment_type: 'remainder' }
-            });
+                metadata: { appointment_id, user_id: userId, payment_type: 'remainder' }
+            }, { idempotencyKey: `rem_${appointment_id}_${balanceDueCents}` });
 
             const paymentId = uuidv4();
             db.run(`INSERT INTO payments (id, appointment_id, user_id, stripe_payment_intent_id, amount, payment_type) VALUES (?, ?, ?, ?, ?, ?)`,
-                [paymentId, appointment_id, user_id, paymentIntent.id, balanceDueCents / 100, 'remainder'],
+                [paymentId, appointment_id, userId, paymentIntent.id, balanceDueCents / 100, 'remainder'],
                 (err) => {
-                    if (err) return res.status(500).json({ error: err.message });
+                    if (err) return serverError(res, err);
                     res.json({ client_secret: paymentIntent.client_secret, payment_id: paymentId });
                 }
             );
         } catch (e) {
-            res.status(500).json({ error: e.message });
+            return serverError(res, e);
+        }
+    });
+});
+
+app.post('/api/payments/confirm-intent', requireAuth, async (req, res) => {
+    const { appointment_id, payment_intent_id } = req.body;
+    if (!appointment_id || !payment_intent_id) {
+        return res.status(400).json({ error: 'appointment_id and payment_intent_id are required.' });
+    }
+    try {
+        const pi = await stripe.paymentIntents.retrieve(payment_intent_id);
+        if (pi.status !== 'succeeded' || pi.metadata?.appointment_id !== appointment_id) {
+            return res.status(400).json({ error: 'Payment not completed or mismatched.' });
+        }
+        if (req.user.role !== 'admin' && pi.metadata?.user_id !== req.user.id) {
+            return res.status(403).json({ error: 'Forbidden' });
+        }
+        const result = await applyPaymentSuccess({
+            appointmentId: appointment_id,
+            paymentIntentId: pi.id,
+            chargeId: pi.latest_charge,
+            amountCents: pi.amount_received || pi.amount,
+            paymentType: pi.metadata?.payment_type,
+            newDate: pi.metadata?.new_date
+        });
+        res.json({ success: true, ...result });
+    } catch (e) {
+        return serverError(res, e);
+    }
+});
+
+// Dev/Testing-only auto-confirm endpoint (disabled in production)
+app.post('/api/payments/test-auto-confirm', requireAuth, (req, res) => {
+    if (process.env.NODE_ENV === 'production') {
+        return res.status(403).json({ error: 'Test auto-confirm is disabled in production.' });
+    }
+
+    const { appointment_id, payment_type = 'full', amount } = req.body;
+    const userId = req.user.id;
+    if (!appointment_id) return res.status(400).json({ error: 'appointment_id is required.' });
+
+    db.get("SELECT * FROM appointments WHERE id = ?", [appointment_id], (err, appointment) => {
+        if (err || !appointment) return res.status(404).json({ error: 'Appointment not found.' });
+        if (req.user.role !== 'admin' && appointment.patientId !== userId) {
+            return res.status(403).json({ error: 'Forbidden' });
+        }
+
+        const finishAutoConfirm = async (amountCents, type, newDate = null) => {
+            try {
+                const fakePiId = `pi_test_auto_${uuidv4()}`;
+                const paymentId = uuidv4();
+                await new Promise((resolve, reject) => {
+                    db.run(
+                        `INSERT INTO payments (id, appointment_id, user_id, stripe_payment_intent_id, amount, payment_type, status) VALUES (?, ?, ?, ?, ?, ?, 'pending')`,
+                        [paymentId, appointment_id, appointment.patientId, fakePiId, amountCents / 100, type],
+                        (insErr) => (insErr ? reject(insErr) : resolve())
+                    );
+                });
+                const result = await applyPaymentSuccess({
+                    appointmentId: appointment_id,
+                    paymentIntentId: fakePiId,
+                    chargeId: `ch_test_auto_${uuidv4()}`,
+                    amountCents,
+                    paymentType: type,
+                    newDate
+                });
+                res.json({ success: true, testMode: true, amount_paid_now: amountCents / 100, ...result });
+            } catch (e) {
+                return serverError(res, e);
+            }
+        };
+
+        if (payment_type === 'reschedule_fee') {
+            db.get("SELECT * FROM slot_holds WHERE appointment_id = ?", [appointment_id], (hErr, hold) => {
+                if (hErr) return serverError(res, hErr);
+                if (!hold || !hold.pending_new_date || new Date() > new Date(hold.expires_at)) {
+                    return res.status(410).json({ error: 'Reschedule hold expired. Please select a slot again.' });
+                }
+                db.get("SELECT defaultConsultationFee, reschedulingFeePercent FROM settings WHERE id = 1", (sErr, settingsRow) => {
+                    if (sErr) return serverError(res, sErr);
+                    const feePercent = settingsRow?.reschedulingFeePercent ?? 10;
+                    db.get("SELECT consultation_fee FROM doctors WHERE id = ?", [appointment.doctorId], (dErr, doctor) => {
+                        if (dErr) return serverError(res, dErr);
+                        const baseFee = doctor?.consultation_fee ?? appointment.total_fee ?? settingsRow?.defaultConsultationFee ?? 50;
+                        const feeAmount = Math.max(1, Math.round((baseFee * (feePercent / 100)) * 100) / 100);
+                        finishAutoConfirm(Math.round(feeAmount * 100), 'reschedule_fee', hold.pending_new_date);
+                    });
+                });
+            });
+            return;
+        }
+
+        if (payment_type === 'remainder') {
+            if (appointment.payment_status !== 'partial') {
+                return res.status(400).json({ error: 'Appointment is not partially paid.' });
+            }
+            const balanceCents = Math.round((appointment.total_fee - appointment.amount_paid) * 100);
+            if (balanceCents <= 0) return res.status(400).json({ error: 'No balance due.' });
+            finishAutoConfirm(balanceCents, 'remainder');
+            return;
+        }
+
+        if (appointment.booking_status !== 'pending_payment') {
+            return res.status(400).json({ error: `Cannot pay for appointment in status: ${appointment.booking_status}` });
+        }
+
+        const totalCents = Math.round(appointment.total_fee * 100);
+        if (payment_type === 'partial') {
+            const minCents = Math.round(appointment.total_fee * 20);
+            const parsedAmount = Number(amount);
+            if (!Number.isInteger(parsedAmount) || parsedAmount < minCents || parsedAmount >= totalCents) {
+                return res.status(400).json({ error: 'Invalid partial payment amount.' });
+            }
+            finishAutoConfirm(parsedAmount, 'partial');
+        } else {
+            finishAutoConfirm(totalCents, 'full');
         }
     });
 });
@@ -518,29 +739,46 @@ app.post('/api/payments/confirm-reschedule', requireAuth, async (req, res) => {
         if (pi.status !== 'succeeded' || pi.metadata?.appointment_id !== appointment_id || pi.metadata?.payment_type !== 'reschedule_fee') {
             return res.status(400).json({ error: 'Payment not completed or mismatched.' });
         }
-        db.run(`UPDATE payments SET status = 'succeeded', stripe_charge_id = ? WHERE stripe_payment_intent_id = ?`, [pi.latest_charge, pi.id]);
-        completeRescheduleWithFee(appointment_id, pi.metadata.new_date);
+        if (req.user.role !== 'admin' && pi.metadata?.user_id !== req.user.id) {
+            return res.status(403).json({ error: 'Forbidden' });
+        }
+        await applyPaymentSuccess({
+            appointmentId: appointment_id,
+            paymentIntentId: pi.id,
+            chargeId: pi.latest_charge,
+            amountCents: pi.amount_received || pi.amount,
+            paymentType: 'reschedule_fee',
+            newDate: pi.metadata.new_date
+        });
         res.json({ success: true, new_date: pi.metadata.new_date });
     } catch (e) {
-        res.status(500).json({ error: e.message });
+        return serverError(res, e);
     }
 });
 
-app.get('/api/appointments/:id/payment', (req, res) => {
+app.get('/api/appointments/:id/payment', requireAuth, (req, res) => {
     db.get("SELECT * FROM appointments WHERE id = ?", [req.params.id], (err, appointment) => {
         if (err || !appointment) return res.status(404).json({ error: "Not found" });
-        
+        if (req.user.role !== 'admin' && appointment.patientId !== req.user.id) {
+            return res.status(403).json({ error: "Forbidden" });
+        }
+
         db.all("SELECT * FROM payments WHERE appointment_id = ?", [req.params.id], (err, payments) => {
-            if (err) return res.status(500).json({ error: err.message });
-            
-            res.json({
-                appointment_id: appointment.id,
-                booking_status: appointment.booking_status,
-                payment_status: appointment.payment_status,
-                total_fee: appointment.total_fee,
-                amount_paid: appointment.amount_paid,
-                balance_due: appointment.total_fee - appointment.amount_paid,
-                payments
+            if (err) return serverError(res, err);
+
+            db.get("SELECT expires_at, pending_new_date FROM slot_holds WHERE appointment_id = ?", [req.params.id], (hErr, hold) => {
+                if (hErr) return serverError(res, hErr);
+                res.json({
+                    appointment_id: appointment.id,
+                    booking_status: appointment.booking_status,
+                    payment_status: appointment.payment_status,
+                    total_fee: appointment.total_fee,
+                    amount_paid: appointment.amount_paid,
+                    balance_due: appointment.total_fee - appointment.amount_paid,
+                    hold_expires_at: hold?.expires_at || null,
+                    pending_new_date: hold?.pending_new_date || null,
+                    payments
+                });
             });
         });
     });
@@ -554,6 +792,10 @@ app.put('/api/appointments/:id/status', requireAuth, (req, res) => {
         if (err || !apt) return res.status(404).json({ error: 'Appointment not found.' });
         if (req.user.role !== 'admin' && apt.patientId !== req.user.id) {
             return res.status(403).json({ error: 'Forbidden' });
+        }
+
+        if (req.user.role !== 'admin' && status !== 'Cancelled') {
+            return res.status(403).json({ error: 'Only clinic staff can mark appointments as Completed or Pending.' });
         }
 
         if (req.user.role === 'admin' && status === 'Cancelled' && apt.booking_status === 'confirmed') {
@@ -770,10 +1012,11 @@ app.put('/api/notifications/read-all', requireAuth, (req, res) => {
 // Admin Refund Endpoint
 app.post('/api/admin/payments/:id/refund', requireAuth, requireAdmin, async (req, res) => {
     const paymentId = req.params.id;
-    
+
     db.get(`SELECT * FROM payments WHERE id = ?`, [paymentId], async (err, payment) => {
         if (err || !payment) return res.status(404).json({ error: "Payment not found" });
         if (payment.status === 'refunded') return res.status(400).json({ error: "Already refunded" });
+        if (payment.status !== 'succeeded') return res.status(400).json({ error: "Only succeeded payments can be refunded" });
 
         try {
             const refund = await stripe.refunds.create({
@@ -781,45 +1024,42 @@ app.post('/api/admin/payments/:id/refund', requireAuth, requireAdmin, async (req
             });
 
             db.serialize(() => {
-                db.run(`UPDATE payments SET status = 'refunded' WHERE id = ?`, [paymentId]);
-
-                db.get(`SELECT * FROM appointments WHERE id = ?`, [payment.appointment_id], (err, row) => {
-                    if (row) {
-                        const newAmountPaid = Math.max(0, row.amount_paid - payment.amount);
-                        let newPaymentStatus = newAmountPaid >= row.total_fee ? 'paid' : (newAmountPaid > 0 ? 'partial' : 'unpaid');
-                        
-                        db.run(`UPDATE appointments SET amount_paid = ?, payment_status = ?, refund_status = 'refunded' WHERE id = ?`, 
-                            [newAmountPaid, newPaymentStatus, payment.appointment_id]);
-                    }
+                db.run('BEGIN IMMEDIATE', () => {
+                    db.run(`UPDATE payments SET status = 'refunded', updated_at = datetime('now') WHERE id = ?`, [paymentId]);
+                    db.get(`SELECT * FROM appointments WHERE id = ?`, [payment.appointment_id], (err, row) => {
+                        if (row) {
+                            const newAmountPaid = Math.max(0, Math.round((row.amount_paid - payment.amount) * 100) / 100);
+                            const newPaymentStatus = newAmountPaid >= row.total_fee ? 'paid' : (newAmountPaid > 0 ? 'partial' : 'unpaid');
+                            db.run(
+                                `UPDATE appointments SET amount_paid = ?, payment_status = ?, refund_status = 'refunded' WHERE id = ?`,
+                                [newAmountPaid, newPaymentStatus, payment.appointment_id],
+                                () => db.run('COMMIT', () => res.json({ success: true, refund }))
+                            );
+                        } else {
+                            db.run('COMMIT', () => res.json({ success: true, refund }));
+                        }
+                    });
                 });
             });
-
-            res.json({ success: true, refund });
         } catch (e) {
-            res.status(500).json({ error: e.message });
+            return serverError(res, e);
         }
     });
 });
 
 app.delete('/api/appointments/:id', requireAuth, (req, res) => {
     const { id } = req.params;
-    const { user_id } = req.query; // Secure verification from frontend
-    
-    db.serialize(() => {
-        if (user_id) {
-            db.run(`DELETE FROM appointments WHERE id = ? AND patientId = ?`, [id, user_id], function(err) {
-                if (err) return res.status(500).json({ error: err.message });
-                db.run(`DELETE FROM slot_holds WHERE appointment_id = ?`, [id]);
-                res.json({ message: "Deleted" });
-            });
-        } else {
-             // Admin delete fallback
-             db.run(`DELETE FROM appointments WHERE id = ?`, [id], function(err) {
-                if (err) return res.status(500).json({ error: err.message });
-                db.run(`DELETE FROM slot_holds WHERE appointment_id = ?`, [id]);
-                res.json({ message: "Deleted" });
-            });
-        }
+    const isAdmin = req.user.role === 'admin';
+    const sql = isAdmin
+        ? `DELETE FROM appointments WHERE id = ?`
+        : `DELETE FROM appointments WHERE id = ? AND patientId = ?`;
+    const params = isAdmin ? [id] : [id, req.user.id];
+
+    db.run(sql, params, function (err) {
+        if (err) return serverError(res, err);
+        if (this.changes === 0) return res.status(404).json({ error: 'Appointment not found or forbidden.' });
+        db.run(`DELETE FROM slot_holds WHERE appointment_id = ?`, [id]);
+        res.json({ message: "Deleted" });
     });
 });
 
@@ -835,7 +1075,7 @@ setInterval(() => {
             });
         });
     });
-}, 5 * 60 * 1000);
+}, 5 * 60 * 1000).unref();
 
 // --- Settings API ---
 app.get('/api/settings', (req, res) => {
@@ -847,36 +1087,41 @@ app.get('/api/settings', (req, res) => {
 
 app.put('/api/settings', requireAuth, requireAdmin, (req, res) => {
     const { name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee, reschedulingFeePercent } = req.body;
+    const duration = Number(slotDuration);
+    const fee = Number(defaultConsultationFee);
     const feePct = reschedulingFeePercent != null ? Number(reschedulingFeePercent) : 10;
+
+    if (!Number.isFinite(duration) || duration < 5 || duration > 240) {
+        return res.status(400).json({ error: 'slotDuration must be between 5 and 240 minutes.' });
+    }
+    if (!Number.isFinite(fee) || fee < 0) {
+        return res.status(400).json({ error: 'defaultConsultationFee must be non-negative.' });
+    }
+    if (!Number.isFinite(feePct) || feePct < 0 || feePct > 100) {
+        return res.status(400).json({ error: 'reschedulingFeePercent must be between 0 and 100.' });
+    }
+
     db.run(`UPDATE settings SET name = ?, workingHoursStart = ?, workingHoursEnd = ?, breakStart = ?, breakEnd = ?, slotDuration = ?, defaultConsultationFee = ?, reschedulingFeePercent = ? WHERE id = 1`,
-        [name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee, feePct],
+        [name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, duration, fee, feePct],
         function (err) {
-            if (err) return res.status(500).json({ error: err.message });
-            res.json({ name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee, reschedulingFeePercent: feePct });
+            if (err) return serverError(res, err);
+            res.json({ name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration: duration, defaultConsultationFee: fee, reschedulingFeePercent: feePct });
         }
     );
 });
 
-app.post('/api/admin/verify', (req, res) => {
+app.post('/api/admin/verify', authLimiter, (req, res) => {
     const { password } = req.body;
+    if (!password) return res.status(400).json({ success: false, error: 'Password is required' });
     db.get("SELECT adminPassword FROM settings WHERE id = 1", async (err, row) => {
-        if (err) return res.status(500).json({ error: err.message });
+        if (err) return serverError(res, err);
 
         if (row && row.adminPassword) {
             try {
-                // Check if it's hashed (contains :)
-                if (row.adminPassword.includes(':')) {
-                    const isValid = await verifyPassword(password, row.adminPassword);
-                    if (isValid) {
-                        const token = jwt.sign({ role: 'admin' }, JWT_SECRET, { expiresIn: '1d' });
-                        return res.json({ success: true, token });
-                    }
-                } else {
-                    // Fallback for legacy plain text (before restart maybe?)
-                    if (row.adminPassword === password) {
-                        const token = jwt.sign({ role: 'admin' }, JWT_SECRET, { expiresIn: '1d' });
-                        return res.json({ success: true, token });
-                    }
+                const isValid = await verifyPassword(password, row.adminPassword);
+                if (isValid) {
+                    const token = jwt.sign({ role: 'admin' }, JWT_SECRET, { expiresIn: '1d' });
+                    return res.json({ success: true, token });
                 }
             } catch (e) { console.error(e); }
         }
@@ -887,13 +1132,16 @@ app.post('/api/admin/verify', (req, res) => {
 
 app.put('/api/admin/password', requireAuth, requireAdmin, async (req, res) => {
     const { newPassword } = req.body;
+    if (!newPassword || String(newPassword).length < 6) {
+        return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
     try {
-        const hashed = await hashPassword(newPassword);
+        const hashed = await hashPassword(String(newPassword));
         db.run("UPDATE settings SET adminPassword = ? WHERE id = 1", [hashed], function (err) {
             if (err) return res.status(500).json({ error: err.message });
             res.json({ success: true });
         });
-    } catch (e) {
+    } catch {
         res.status(500).json({ error: "Hashing failed" });
     }
 });
@@ -902,13 +1150,17 @@ app.use((req, res) => {
     res.status(404).json({ error: `Route ${req.method} ${req.url} not found.` });
 });
 
-app.use((err, req, res, next) => {
+app.use((err, req, res, _next) => {
     console.error(`[${new Date().toISOString()}] ${req.method} ${req.url}`, err.message);
     res.status(err.status || 500).json({
         error: process.env.NODE_ENV === 'production' ? 'An unexpected error occurred.' : err.message
     });
 });
 
-app.listen(PORT, () => {
-    console.log(`Server running on http://localhost:${PORT}`);
-});
+if (require.main === module) {
+    app.listen(PORT, () => {
+        console.log(`Server running on http://localhost:${PORT}`);
+    });
+}
+
+module.exports = app;

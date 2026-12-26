@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { Clock, Calendar } from 'lucide-react';
-import { format, isWithinInterval, parse, set } from 'date-fns';
+import { format, isWithinInterval, parse } from 'date-fns';
 
 const ClinicClock = () => {
     const { state } = useApp();
@@ -34,7 +34,7 @@ const ClinicClock = () => {
             }
 
             return { status: 'OPEN', color: 'success' };
-        } catch (error) {
+        } catch {
             return { status: 'CLOSED', color: 'danger' };
         }
     };

@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useReducer, useEffect, useState, useCallback } from 'react';
+import React, { createContext, useContext, useReducer, useEffect, useState, useCallback, useMemo, useRef } from 'react';
 
 const AppContext = createContext();
 
@@ -83,7 +83,9 @@ export const AppProvider = ({ children }) => {
     const [loading, setLoading] = useState(true);
 
     const [token, setToken] = useState(() => localStorage.getItem('token') || null);
+    const [userRole, setUserRole] = useState(() => localStorage.getItem('userRole') || null);
     const [notifications, setNotifications] = useState([]);
+    const lastUnreadCountRef = useRef(0);
 
     const authFetch = useCallback((url, options = {}) => {
         const headers = { ...options.headers };
@@ -91,23 +93,22 @@ export const AppProvider = ({ children }) => {
         return fetch(url, { ...options, headers });
     }, [token]);
 
-    const fetchData = async (signal) => {
+    const fetchData = useCallback(async (signal) => {
         try {
             setLoading(true);
-            const [doctorsRes, patientsRes, appointmentsRes, settingsRes] = await Promise.all([
+            const requests = [
                 authFetch(`${API_BASE}/doctors`, { signal }),
-                authFetch(`${API_BASE}/patients`, { signal }),
-                authFetch(`${API_BASE}/appointments`, { signal }),
-                authFetch(`${API_BASE}/settings`, { signal })
-            ]);
+                authFetch(`${API_BASE}/settings`, { signal }),
+                token ? authFetch(`${API_BASE}/appointments`, { signal }) : Promise.resolve(null),
+                token && userRole === 'admin' ? authFetch(`${API_BASE}/patients`, { signal }) : Promise.resolve(null)
+            ];
 
-            const doctors = await doctorsRes.json();
-            const patients = await patientsRes.json();
-            const appointments = await appointmentsRes.json();
-            const settings = await settingsRes.json();
+            const [doctorsRes, settingsRes, appointmentsRes, patientsRes] = await Promise.all(requests);
 
-            // Check for errors in response (assuming server returns {error: ...} on failure, but Promise.all throws on network error)
-            // If server returns array, it's good.
+            const doctors = doctorsRes && doctorsRes.ok ? await doctorsRes.json() : [];
+            const settings = settingsRes && settingsRes.ok ? await settingsRes.json() : initialState.clinicSettings;
+            const appointments = appointmentsRes && appointmentsRes.ok ? await appointmentsRes.json() : [];
+            const patients = patientsRes && patientsRes.ok ? await patientsRes.json() : [];
 
             dispatch({
                 type: 'SET_INITIAL_DATA',
@@ -115,7 +116,7 @@ export const AppProvider = ({ children }) => {
                     doctors: Array.isArray(doctors) ? doctors : [],
                     patients: Array.isArray(patients) ? patients : [],
                     appointments: Array.isArray(appointments) ? appointments : [],
-                    clinicSettings: settings.error ? initialState.clinicSettings : settings
+                    clinicSettings: settings && !settings.error ? settings : initialState.clinicSettings
                 }
             });
         } catch (error) {
@@ -125,16 +126,16 @@ export const AppProvider = ({ children }) => {
         } finally {
             setLoading(false);
         }
-    };
+    }, [authFetch, token, userRole]);
 
     useEffect(() => {
         const controller = new AbortController();
         fetchData(controller.signal);
         return () => controller.abort();
-    }, [token]); // Refetch if token changes
+    }, [fetchData]);
 
     const fetchNotifications = useCallback(async () => {
-        if (!token) {
+        if (!token || userRole !== 'patient') {
             setNotifications([]);
             return;
         }
@@ -142,39 +143,48 @@ export const AppProvider = ({ children }) => {
             const res = await authFetch(`${API_BASE}/notifications`);
             if (res.ok) {
                 const rows = await res.json();
-                setNotifications(Array.isArray(rows) ? rows : []);
+                const list = Array.isArray(rows) ? rows : [];
+                const newUnread = list.filter(n => !n.is_read).length;
+                if (newUnread > lastUnreadCountRef.current) {
+                    fetchData();
+                }
+                lastUnreadCountRef.current = newUnread;
+                setNotifications(list);
             }
         } catch {
             // Ignore transient polling errors
         }
-    }, [token, authFetch]);
+    }, [token, userRole, authFetch, fetchData]);
 
     useEffect(() => {
-        if (!token) {
+        if (!token || userRole !== 'patient') {
             setNotifications([]);
+            lastUnreadCountRef.current = 0;
             return;
         }
         fetchNotifications();
-        const interval = setInterval(fetchNotifications, 30000);
+        const interval = setInterval(() => {
+            if (!document.hidden) fetchNotifications();
+        }, 30000);
         return () => clearInterval(interval);
-    }, [token, fetchNotifications]);
+    }, [token, userRole, fetchNotifications]);
 
-    const markNotificationRead = async (id) => {
+    const markNotificationRead = useCallback(async (id) => {
         const res = await authFetch(`${API_BASE}/notifications/${id}/read`, { method: 'PUT' });
         if (res.ok) {
             setNotifications(prev => prev.map(n => n.id === id ? { ...n, is_read: 1 } : n));
         }
-    };
+    }, [authFetch]);
 
-    const markAllNotificationsRead = async () => {
+    const markAllNotificationsRead = useCallback(async () => {
         const res = await authFetch(`${API_BASE}/notifications/read-all`, { method: 'PUT' });
         if (res.ok) {
             setNotifications(prev => prev.map(n => ({ ...n, is_read: 1 })));
         }
-    };
+    }, [authFetch]);
 
     // Async Dispatch Wrapper
-    const asyncDispatch = async (action) => {
+    const asyncDispatch = useCallback(async (action) => {
         try {
             let response;
             let data;
@@ -319,17 +329,17 @@ export const AppProvider = ({ children }) => {
             // Surface the error to the caller instead of blocking the UI with alert()
             throw error;
         }
-    };
+    }, [authFetch, fetchNotifications]);
 
     const [darkMode, setDarkMode] = useState(() => {
         try {
             return localStorage.getItem('theme') === 'dark';
-        } catch (e) {
+        } catch {
             return false;
         }
     });
 
-    const toggleTheme = () => {
+    const toggleTheme = useCallback(() => {
         setDarkMode(prev => {
             const newMode = !prev;
             try {
@@ -342,15 +352,13 @@ export const AppProvider = ({ children }) => {
             } catch (e) { console.error(e); }
             return newMode;
         });
-    };
-
-    const [userRole, setUserRole] = useState(() => localStorage.getItem('userRole') || null);
+    }, []);
 
     useEffect(() => {
         if (darkMode) {
             document.documentElement.classList.add('dark');
         }
-    }, []);
+    }, [darkMode]);
 
     const [currentUser, setCurrentUser] = useState(() => {
         try {
@@ -378,32 +386,35 @@ export const AppProvider = ({ children }) => {
         localStorage.removeItem('userRole');
     };
 
-    const unreadCount = notifications.filter(n => !n.is_read).length;
+    const unreadCount = useMemo(() => notifications.filter(n => !n.is_read).length, [notifications]);
+
+    const contextValue = useMemo(() => ({
+        state,
+        dispatch: asyncDispatch,
+        loading,
+        darkMode,
+        toggleTheme,
+        userRole,
+        login,
+        logout,
+        currentUser,
+        token,
+        authFetch,
+        API_BASE,
+        refreshData: () => fetchData(),
+        notifications,
+        unreadCount,
+        markNotificationRead,
+        markAllNotificationsRead,
+        refreshNotifications: fetchNotifications
+    }), [state, asyncDispatch, loading, darkMode, toggleTheme, userRole, currentUser, token, authFetch, fetchData, notifications, unreadCount, markNotificationRead, markAllNotificationsRead, fetchNotifications]);
 
     return (
-        <AppContext.Provider value={{
-            state,
-            dispatch: asyncDispatch,
-            loading,
-            darkMode,
-            toggleTheme,
-            userRole,
-            login,
-            logout,
-            currentUser,
-            token,
-            authFetch,
-            API_BASE,
-            refreshData: () => fetchData(),
-            notifications,
-            unreadCount,
-            markNotificationRead,
-            markAllNotificationsRead,
-            refreshNotifications: fetchNotifications
-        }}>
+        <AppContext.Provider value={contextValue}>
             {!loading ? children : <div style={{ display: 'flex', height: '100vh', alignItems: 'center', justifyContent: 'center' }}>Loading...</div>}
         </AppContext.Provider>
     );
 };
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const useApp = () => useContext(AppContext);

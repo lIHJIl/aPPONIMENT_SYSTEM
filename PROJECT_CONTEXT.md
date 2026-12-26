@@ -127,6 +127,8 @@ aPPONIMENT_SYSTEM/
 │   ├── db.js                   # SQLite connection, schema creation, migrations, default seed data
 │   ├── services/
 │   │   └── mailer.js           # Prototype Nodemailer service (Ethereal preview URL + console fallback)
+│   └── tests/
+│       └── api.test.js         # Integration & security tests (`npm test`)
 │   ├── package.json            # Backend deps (express, stripe, sqlite3, helmet, jwt, etc.)
 │   ├── nodemon.json            # Nodemon config — ignores clinic.db changes
 │   ├── .env                    # Backend secrets (STRIPE keys, JWT_SECRET, PORT, DB_PATH)
@@ -534,7 +536,7 @@ All endpoints are prefixed with `/api`. Base URL: `http://localhost:3000/api`.
 | `POST` | `/appointments/:id/acknowledge` | Auth | Patient acknowledges staff reschedule/cancel | — | `{ id, change_status, acknowledged_at }` |
 | `POST` | `/appointments/:id/patient-cancel` | Auth | Patient cancels after change (sets `refund_status = 'requested'` if paid) | — | `{ id, status, booking_status, refund_status }` |
 | `DELETE` | `/appointments/:id` | Auth | Delete appointment + slot hold | Query: `?user_id=` (optional) | `{ message: "Deleted" }` |
-| `GET` | `/appointments/:id/payment` | None | Get payment details for appointment | — | `{ appointment_id, booking_status, payment_status, total_fee, amount_paid, balance_due, payments[] }` |
+| `GET` | `/appointments/:id/payment` | Auth | Get payment details + `hold_expires_at` (owner/admin) | — | `{ appointment_id, booking_status, payment_status, total_fee, amount_paid, balance_due, hold_expires_at, pending_new_date, payments[] }` |
 
 #### Notifications
 
@@ -548,10 +550,12 @@ All endpoints are prefixed with `/api`. Base URL: `http://localhost:3000/api`.
 
 | Method | Endpoint | Auth | Description | Request Body | Response |
 |---|---|---|---|---|---|
-| `POST` | `/payments/create-intent` | Auth | Create Stripe PaymentIntent | `{ appointment_id, user_id, payment_type, amount }` | `{ client_secret, payment_id }` |
+| `POST` | `/payments/create-intent` | Auth | Create Stripe PaymentIntent | `{ appointment_id, payment_type, amount }` | `{ client_secret, payment_id }` |
+| `POST` | `/payments/confirm-intent` | Auth | Verify succeeded PaymentIntent and credit appointment idempotently | `{ appointment_id, payment_intent_id }` | `{ success, ... }` |
+| `POST` | `/payments/test-auto-confirm` | Auth (dev/test only) | Auto-confirm payment in dev/test mode (`403` in prod) | `{ appointment_id, payment_type, amount? }` | `{ success, testMode: true, ... }` |
 | `POST` | `/payments/create-reschedule-intent` | Auth | Create Stripe PaymentIntent for ≤24h reschedule fee | `{ appointment_id }` | `{ client_secret, payment_id, fee_amount, new_date }` |
 | `POST` | `/payments/confirm-reschedule` | Auth | Verify succeeded reschedule fee PaymentIntent and move slot | `{ appointment_id, payment_intent_id }` | `{ success, new_date }` |
-| `POST` | `/payments/pay-remainder` | Auth | Pay remaining balance | `{ appointment_id, user_id }` | `{ client_secret, payment_id }` |
+| `POST` | `/payments/pay-remainder` | Auth | Pay remaining balance | `{ appointment_id }` | `{ client_secret, payment_id }` |
 | `POST` | `/payments/webhook` | Stripe sig | Stripe webhook (raw body) | Stripe event JSON | `{ received: true }` |
 
 #### Admin

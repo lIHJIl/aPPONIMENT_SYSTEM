@@ -1,20 +1,25 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { Plus, Trash2, CheckCircle, XCircle, Calendar, Clock, CalendarClock, AlertTriangle, Phone } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { useToast } from '../components/UI/Toast';
 import Modal from '../components/UI/Modal';
-import { format, parseISO, isSameMinute, addMinutes, parse, isWithinInterval } from 'date-fns';
+import { format, parseISO, addMinutes, parse, isWithinInterval } from 'date-fns';
 import { useNavigate } from 'react-router-dom';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
 
 const Appointments = () => {
-    const { state, dispatch, userRole, currentUser, token } = useApp();
+    const { state, dispatch, userRole, currentUser, authFetch, refreshData, API_BASE: ctxApiBase } = useApp();
+    const { addToast } = useToast();
+    const apiBase = ctxApiBase || API_BASE;
     const navigate = useNavigate();
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [processing, setProcessing] = useState(false);
     const [rescheduleTarget, setRescheduleTarget] = useState(null);
     const [rescheduleData, setRescheduleData] = useState({ newDate: '', reason: '' });
     const [rescheduleProcessing, setRescheduleProcessing] = useState(false);
+    const [cancelModalTarget, setCancelModalTarget] = useState(null);
+    const [cancelReason, setCancelReason] = useState('');
 
     const [formData, setFormData] = useState({
         doctorId: '',
@@ -105,7 +110,7 @@ const Appointments = () => {
         const now = new Date();
 
         if (selectedDate < now) {
-            alert('Cannot book appointments in the past.');
+            addToast('Cannot book appointments in the past.', 'error');
             return;
         }
 
@@ -116,37 +121,53 @@ const Appointments = () => {
             const bEnd = parse(breakEnd, 'HH:mm', new Date());
 
             if (isWithinInterval(appointmentTime, { start: bStart, end: bEnd })) {
-                alert(`Cannot book during break hours (${breakStart} - ${breakEnd}).`);
+                addToast(`Cannot book during break hours (${breakStart} - ${breakEnd}).`, 'error');
                 return;
             }
         }
 
         if (!checkAvailability(formData.doctorId, formData.date)) {
             const duration = state.clinicSettings.slotDuration || 30;
-            alert(`Doctor is not available at this time (${duration} min slot conflict).`);
+            addToast(`Doctor is not available at this time (${duration} min slot conflict).`, 'error');
             return;
         }
         setProcessing(true);
         try {
             const res = await dispatch({ type: 'ADD_APPOINTMENT', payload: formData });
+            if (res?.error) throw new Error(res.error);
             setIsModalOpen(false);
             setFormData({ doctorId: '', patientId: userRole === 'patient' && currentUser ? currentUser.id : '', date: '', reason: '' });
             if (res && res.id) {
                 navigate(`/payment/${res.id}`);
             }
         } catch (err) {
-            alert('Failed to book appointment: ' + err.message);
+            addToast('Failed to book appointment: ' + err.message, 'error');
         } finally {
             setProcessing(false);
         }
     };
 
-    const handleStatusChange = (id, status) => {
-        let reason = undefined;
-        if (status === 'Cancelled' && ['admin', 'staff'].includes(userRole)) {
-            reason = window.prompt('Optional reason for cancellation (sent to patient):') || 'Cancelled by clinic staff';
+    const handleStatusChange = async (id, status, reason = undefined) => {
+        if (status === 'Cancelled' && ['admin', 'staff'].includes(userRole) && reason === undefined) {
+            setCancelModalTarget(id);
+            setCancelReason('');
+            return;
         }
-        dispatch({ type: 'UPDATE_APPOINTMENT_STATUS', payload: { id, status, reason } });
+        try {
+            const res = await dispatch({ type: 'UPDATE_APPOINTMENT_STATUS', payload: { id, status, reason } });
+            if (res?.error) throw new Error(res.error);
+            addToast(`Appointment marked as ${status}.`, 'success');
+        } catch (err) {
+            addToast(err.message || 'Failed to update status.', 'error');
+        }
+    };
+
+    const handleConfirmAdminCancel = async (e) => {
+        e.preventDefault();
+        if (!cancelModalTarget) return;
+        const targetId = cancelModalTarget;
+        setCancelModalTarget(null);
+        await handleStatusChange(targetId, 'Cancelled', cancelReason.trim() || 'Cancelled by clinic staff');
     };
 
     const openRescheduleModal = (apt) => {
@@ -164,87 +185,93 @@ const Appointments = () => {
                 payload: { id: rescheduleTarget.id, newDate: rescheduleData.newDate, reason: rescheduleData.reason }
             });
             if (!res.ok) {
-                alert(res.error || 'Failed to reschedule appointment');
+                addToast(res.error || 'Failed to reschedule appointment', 'error');
                 return;
             }
             if (res.requiresFee) {
                 const targetId = rescheduleTarget.id;
                 setRescheduleTarget(null);
                 navigate(`/payment/${targetId}?mode=reschedule&feeAmount=${res.feeAmount}&newDate=${encodeURIComponent(res.newDate)}`, {
-                    state: { feeAmount: res.feeAmount, newDate: res.newDate }
+                    state: { feeAmount: res.feeAmount, newDate: res.newDate, expiresAt: res.expiresAt }
                 });
                 return;
             }
             setRescheduleTarget(null);
+            addToast('Appointment rescheduled successfully.', 'success');
         } catch (err) {
-            alert('Reschedule failed: ' + err.message);
+            addToast('Reschedule failed: ' + err.message, 'error');
         } finally {
             setRescheduleProcessing(false);
         }
     };
 
-    const handleAcknowledge = (id) => dispatch({ type: 'ACKNOWLEDGE_APPOINTMENT', payload: { id } });
-
-    const handlePatientCancel = (id) => {
-        if (!window.confirm('Cancel this appointment? If paid, a refund request will be sent to clinic admin.')) return;
-        dispatch({ type: 'PATIENT_CANCEL_APPOINTMENT', payload: { id } });
+    const handleAcknowledge = async (id) => {
+        try {
+            await dispatch({ type: 'ACKNOWLEDGE_APPOINTMENT', payload: { id } });
+            addToast('Change acknowledged.', 'success');
+        } catch (err) {
+            addToast(err.message || 'Failed to acknowledge.', 'error');
+        }
     };
 
-    const handleDelete = (id) => {
-        if (confirm('Delete this appointment record?')) {
-            dispatch({ type: 'DELETE_APPOINTMENT', payload: id });
+    const handlePatientCancel = async (id) => {
+        try {
+            await dispatch({ type: 'PATIENT_CANCEL_APPOINTMENT', payload: { id } });
+            addToast('Appointment cancelled.', 'info');
+        } catch (err) {
+            addToast(err.message || 'Failed to cancel appointment.', 'error');
+        }
+    };
+
+    const handleDelete = async (id) => {
+        try {
+            await dispatch({ type: 'DELETE_APPOINTMENT', payload: id });
+            addToast('Appointment deleted.', 'info');
+        } catch (err) {
+            addToast(err.message || 'Failed to delete appointment.', 'error');
         }
     };
 
     const handleRefund = async (id) => {
-        if (!confirm('Are you sure you want to refund this payment?')) return;
         try {
-            const authHeaders = token ? { 'Authorization': `Bearer ${token}` } : {};
-            const payRes = await fetch(`${API_BASE}/appointments/${id}/payment`, { headers: authHeaders });
+            const payRes = await authFetch(`${apiBase}/appointments/${id}/payment`);
             const payData = await payRes.json();
             if (!payData.payments || payData.payments.length === 0) {
-                 alert("No payments found"); return;
+                addToast('No payments found.', 'warning');
+                return;
             }
-            // Refund the most recent successful payment
             const validPayment = payData.payments.find(p => p.status === 'succeeded');
             if (!validPayment) {
-                 alert("No valid successful payment to refund."); return;
+                addToast('No valid successful payment to refund.', 'warning');
+                return;
             }
-            
-            const res = await fetch(`${API_BASE}/admin/payments/${validPayment.id}/refund`, {
-                method: 'POST',
-                headers: authHeaders
+
+            const res = await authFetch(`${apiBase}/admin/payments/${validPayment.id}/refund`, {
+                method: 'POST'
             });
             if (res.ok) {
-                 alert('Refund successful');
-                 // Update local state instead of full reload
-                 dispatch({ type: 'UPDATE_APPOINTMENT_STATUS', payload: { id, status: 'Pending' } });
+                addToast('Refund processed successfully.', 'success');
+                await refreshData();
             } else {
-                 const errData = await res.json();
-                 alert('Refund failed: ' + errData.error);
+                const errData = await res.json();
+                addToast('Refund failed: ' + errData.error, 'error');
             }
         } catch (e) {
-            alert('Error processing refund: ' + e.message);
+            addToast('Error processing refund: ' + e.message, 'error');
         }
     };
 
-    const statusColors = {
-        Pending: 'text-yellow-600 bg-yellow-100',
-        Completed: 'text-green-600 bg-green-100',
-        Cancelled: 'text-red-600 bg-red-100'
-    };
-
-    // Filter appointments for Patient role
-    const filteredAppointments = userRole === 'patient' && currentUser
-        ? state.appointments.filter(apt => apt.patientId === currentUser.id)
-        : state.appointments;
-
     // Sort: Pending first, then by date
-    const sortedAppointments = [...filteredAppointments].sort((a, b) => {
-        if (a.status === 'Pending' && b.status !== 'Pending') return -1;
-        if (a.status !== 'Pending' && b.status === 'Pending') return 1;
-        return new Date(b.date) - new Date(a.date);
-    });
+    const sortedAppointments = useMemo(() => {
+        const filtered = userRole === 'patient' && currentUser
+            ? state.appointments.filter(apt => apt.patientId === currentUser.id)
+            : state.appointments;
+        return [...filtered].sort((a, b) => {
+            if (a.status === 'Pending' && b.status !== 'Pending') return -1;
+            if (a.status !== 'Pending' && b.status === 'Pending') return 1;
+            return new Date(b.date) - new Date(a.date);
+        });
+    }, [state.appointments, userRole, currentUser]);
 
     const pendingPatientChanges = userRole === 'patient'
         ? sortedAppointments.filter(apt => apt.change_status === 'pending_patient_response')
@@ -577,13 +604,40 @@ const Appointments = () => {
                         )}
 
                         <div className="form-row" style={{ marginTop: '0.5rem' }}>
-                            <button type="button" onClick={() => setRescheduleTarget(null)} className="btn" style={{ flex: 1, border: '1px solid #ddd' }}>Close</button>
+                            <button type="button" onClick={() => setRescheduleTarget(null)} className="btn" style={{ flex: 1, border: '1px solid hsl(var(--border))' }}>Close</button>
                             <button type="submit" disabled={rescheduleProcessing || !rescheduleData.newDate || rescheduleData.newDate.endsWith('T00:00:00.000Z')} className="btn btn-primary" style={{ flex: 1 }}>
                                 {rescheduleProcessing ? 'Processing...' : 'Confirm Reschedule'}
                             </button>
                         </div>
                     </form>
                 )}
+            </Modal>
+
+            <Modal
+                isOpen={Boolean(cancelModalTarget)}
+                onClose={() => setCancelModalTarget(null)}
+                title="Cancel Appointment"
+            >
+                <form onSubmit={handleConfirmAdminCancel} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                    <p style={{ margin: 0, fontSize: '0.9rem', color: 'hsl(var(--text-muted))' }}>
+                        The patient will be notified immediately via email and in-app alert.
+                    </p>
+                    <div>
+                        <label htmlFor="admin-cancel-reason" style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 500 }}>Reason (optional)</label>
+                        <input
+                            id="admin-cancel-reason"
+                            type="text"
+                            placeholder="e.g., Doctor unavailable"
+                            value={cancelReason}
+                            onChange={(e) => setCancelReason(e.target.value)}
+                            style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', border: '1px solid hsl(var(--border))', background: 'hsl(var(--surface))', color: 'hsl(var(--text-main))' }}
+                        />
+                    </div>
+                    <div className="form-row">
+                        <button type="button" onClick={() => setCancelModalTarget(null)} className="btn" style={{ flex: 1, border: '1px solid hsl(var(--border))' }}>Keep Appointment</button>
+                        <button type="submit" className="btn" style={{ flex: 1, background: 'hsl(var(--danger))', color: 'white' }}>Confirm Cancel</button>
+                    </div>
+                </form>
             </Modal>
         </div >
     );

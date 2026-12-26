@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "lint": "eslint . --ext js,jsx --report-unused-disable-directives --max-warnings 0",
+    "lint": "eslint . --report-unused-disable-directives --max-warnings 0",
+    "test": "node --test server/tests/*.test.js",
     "preview": "vite preview",
     "server": "cd server && npm run dev",
     "all": "concurrently \"npm run server\" \"npm run dev\""

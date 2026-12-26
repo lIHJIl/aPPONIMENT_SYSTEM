@@ -1,9 +1,8 @@
 import React from 'react';
-import { useParams, useNavigate, useLocation } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { CheckCircle, Calendar, ArrowRight } from 'lucide-react';
 
 const BookingConfirmedPage = () => {
-    const { id } = useParams();
     const navigate = useNavigate();
     const location = useLocation();
 
@@ -61,8 +60,8 @@ const BookingConfirmedPage = () => {
                     <div style={{
                         padding: '1rem',
                         background: 'hsl(var(--warning) / 0.1)',
-                        borderLeft: '4px solid hsl(var(--warning))',
-                        borderRadius: '0 8px 8px 0',
+                        border: '1px solid hsl(var(--warning) / 0.4)',
+                        borderRadius: '8px',
                         marginBottom: '2rem',
                         textAlign: 'left'
                     }}>

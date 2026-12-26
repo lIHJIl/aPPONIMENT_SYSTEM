@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { NavLink } from 'react-router-dom';
 import { LayoutDashboard, Calendar, Users, Stethoscope, Settings, Moon, Sun, X, LogOut } from 'lucide-react';
@@ -67,9 +66,8 @@ const Sidebar = ({ isOpen, onClose }) => {
                 {userRole === 'patient' && <NotificationBell onNavigate={onClose} />}
                 <ClinicClock />
                 <button
-                    onClick={() => {
-                        if (confirm('Are you sure you want to log out?')) logout();
-                    }}
+                    type="button"
+                    onClick={logout}
                     style={{
                         display: 'flex',
                         alignItems: 'center',

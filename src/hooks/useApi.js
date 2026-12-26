@@ -1,16 +1,17 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 
 export function useApi(url, options = {}) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
 
-  const execute = useCallback(async () => {
+  const execute = useCallback(async (signal) => {
     setLoading(true);
     setError(null);
-    const controller = new AbortController();
     try {
-      const res = await fetch(url, { ...options, signal: controller.signal });
+      const res = await fetch(url, { ...optionsRef.current, signal });
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         throw new Error(body.error || `Request failed with status ${res.status}`);
@@ -22,10 +23,13 @@ export function useApi(url, options = {}) {
     } finally {
       setLoading(false);
     }
-    return () => controller.abort();
   }, [url]);
 
-  useEffect(() => { execute(); }, [execute]);
+  useEffect(() => {
+    const controller = new AbortController();
+    execute(controller.signal);
+    return () => controller.abort();
+  }, [execute]);
 
-  return { data, loading, error, refetch: execute };
+  return { data, loading, error, refetch: () => execute() };
 }

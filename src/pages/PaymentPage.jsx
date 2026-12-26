@@ -13,13 +13,15 @@ const PaymentPage = () => {
     const [searchParams] = useSearchParams();
     const location = useLocation();
     const navigate = useNavigate();
-    const { currentUser, state, dispatch, token, refreshData } = useApp();
+    const { state, dispatch, authFetch, refreshData } = useApp();
     const { addToast } = useToast();
 
     const isRescheduleFee = searchParams.get('mode') === 'reschedule';
     const rescheduleState = location.state || {};
     const rescheduleFeeAmount = Number(rescheduleState.feeAmount ?? searchParams.get('feeAmount') ?? 0);
     const rescheduleNewDate = rescheduleState.newDate ?? searchParams.get('newDate') ?? '';
+    const rescheduleExpiresAt = rescheduleState.expiresAt || null;
+    const [confirmingCancel, setConfirmingCancel] = useState(false);
     
     const stripe = useStripe();
     const elements = useElements();
@@ -37,7 +39,7 @@ const PaymentPage = () => {
         const controller = new AbortController();
         const fetchDetails = async () => {
             try {
-                const res = await fetch(`${API_BASE}/appointments/${id}/payment`, {
+                const res = await authFetch(`${API_BASE}/appointments/${id}/payment`, {
                     signal: controller.signal
                 });
                 if (!res.ok) throw new Error('Failed to fetch appointment data');
@@ -62,7 +64,7 @@ const PaymentPage = () => {
         };
         fetchDetails();
         return () => controller.abort();
-    }, [id, navigate, addToast, isRescheduleFee]);
+    }, [id, navigate, addToast, isRescheduleFee, authFetch]);
 
     useEffect(() => {
         if (state.appointments.length > 0 && appointment) {
@@ -88,12 +90,9 @@ const PaymentPage = () => {
         if (isRescheduleFee) {
             setProcessing(true);
             try {
-                const res = await fetch(`${API_BASE}/payments/create-reschedule-intent`, {
+                const res = await authFetch(`${API_BASE}/payments/create-reschedule-intent`, {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-                    },
+                    headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ appointment_id: id })
                 });
                 const data = await res.json();
@@ -112,12 +111,9 @@ const PaymentPage = () => {
                     setErrorMsg(error.message);
                     setProcessing(false);
                 } else if (paymentIntent && paymentIntent.status === 'succeeded') {
-                    await fetch(`${API_BASE}/payments/confirm-reschedule`, {
+                    await authFetch(`${API_BASE}/payments/confirm-reschedule`, {
                         method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            ...(token ? { 'Authorization': `Bearer ${token}` } : {})
-                        },
+                        headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ appointment_id: id, payment_intent_id: paymentIntent.id })
                     });
                     await refreshData();
@@ -135,7 +131,7 @@ const PaymentPage = () => {
         const totalFee = appointment.total_fee;
 
         if (paymentOption === 'full') {
-            amountToPay = totalFee * 100;
+            amountToPay = Math.round(totalFee * 100);
         } else {
             const deposit = parseFloat(depositAmount);
             if (isNaN(deposit) || deposit < totalFee * 0.2 || deposit >= totalFee) {
@@ -148,12 +144,11 @@ const PaymentPage = () => {
         setProcessing(true);
 
         try {
-            const res = await fetch(`${API_BASE}/payments/create-intent`, {
+            const res = await authFetch(`${API_BASE}/payments/create-intent`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     appointment_id: id,
-                    user_id: currentUser?.id,
                     payment_type: paymentOption,
                     amount: amountToPay
                 })
@@ -177,16 +172,78 @@ const PaymentPage = () => {
                 setErrorMsg(error.message);
                 setProcessing(false);
             } else if (paymentIntent && paymentIntent.status === 'succeeded') {
+                await authFetch(`${API_BASE}/payments/confirm-intent`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ appointment_id: id, payment_intent_id: paymentIntent.id })
+                });
+                await refreshData();
                 addToast('Payment successful! Your appointment is confirmed.', 'success');
-                dispatch({ type: 'UPDATE_APPOINTMENT_STATUS', payload: { id, status: 'Confirmed' } });
-                
+
                 navigate(`/booking-confirmed/${id}`, {
-                   state: { 
-                       doctorName, 
-                       date: state.appointments.find(a => a.id === id)?.date, 
-                       amountPaid: amountToPay / 100, 
-                       balanceDue: totalFee - (amountToPay / 100) 
-                   } 
+                   state: {
+                       doctorName,
+                       date: state.appointments.find(a => a.id === id)?.date,
+                       amountPaid: amountToPay / 100,
+                       balanceDue: totalFee - (amountToPay / 100)
+                   }
+                });
+            }
+        } catch (err) {
+            setErrorMsg(err.message);
+            setProcessing(false);
+        }
+    };
+
+    const handleTestAutoConfirm = async () => {
+        if (expired || processing) return;
+        setErrorMsg('');
+
+        let amountToPay = 0;
+        const totalFee = appointment.total_fee;
+        if (!isRescheduleFee) {
+            if (paymentOption === 'full') {
+                amountToPay = Math.round(totalFee * 100);
+            } else {
+                const deposit = parseFloat(depositAmount);
+                if (isNaN(deposit) || deposit < totalFee * 0.2 || deposit >= totalFee) {
+                    setErrorMsg(`Deposit must be between ₹${(totalFee * 0.2).toFixed(2)} and ₹${(totalFee - 0.01).toFixed(2)}`);
+                    return;
+                }
+                amountToPay = Math.round(deposit * 100);
+            }
+        }
+
+        setProcessing(true);
+        try {
+            const res = await authFetch(`${API_BASE}/payments/test-auto-confirm`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    appointment_id: id,
+                    payment_type: isRescheduleFee ? 'reschedule_fee' : paymentOption,
+                    amount: amountToPay
+                })
+            });
+            const data = await res.json();
+            if (!res.ok) {
+                if (res.status === 410) handleExpire();
+                else throw new Error(data.error || 'Auto-confirm failed');
+                return;
+            }
+            await refreshData();
+            if (isRescheduleFee) {
+                addToast('Test mode: Rescheduling fee auto-confirmed!', 'success');
+                navigate('/appointments');
+            } else {
+                addToast('Test mode: Payment auto-confirmed!', 'success');
+                navigate(`/booking-confirmed/${id}`, {
+                    state: {
+                        doctorName,
+                        date: state.appointments.find(a => a.id === id)?.date,
+                        amountPaid: amountToPay / 100,
+                        balanceDue: totalFee - (amountToPay / 100)
+                    }
                 });
             }
         } catch (err) {
@@ -196,13 +253,9 @@ const PaymentPage = () => {
     };
 
     const handleCancel = async () => {
-        if (!window.confirm("Are you sure you want to cancel? Your reserved slot will be released.")) return;
-        
         try {
-            const url = `${API_BASE}/appointments/${id}?user_id=${currentUser?.id}`;
-            const res = await fetch(url, {
-                method: 'DELETE',
-                headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+            const res = await authFetch(`${API_BASE}/appointments/${id}`, {
+                method: 'DELETE'
             });
             if (!res.ok) throw new Error('Failed to cancel');
             dispatch({ type: 'DELETE_APPOINTMENT', payload: id });
@@ -225,8 +278,8 @@ const PaymentPage = () => {
                     <h1 style={{ fontSize: '1.5rem', fontWeight: 700, margin: 0 }}>Secure Checkout</h1>
                 </div>
 
-                {!expired && aptDetails && aptDetails.createdAt && (
-                    <SlotHoldTimer expiresAt={new Date(new Date(aptDetails.createdAt).getTime() + 10 * 60000).toISOString()} onExpire={handleExpire} />
+                {!expired && (isRescheduleFee ? rescheduleExpiresAt : appointment.hold_expires_at) && (
+                    <SlotHoldTimer expiresAt={isRescheduleFee ? rescheduleExpiresAt : appointment.hold_expires_at} onExpire={handleExpire} />
                 )}
 
                 <div style={{ background: 'hsl(var(--surface))', padding: '1.5rem', borderRadius: '12px', marginBottom: '2rem' }}>
@@ -301,13 +354,40 @@ const PaymentPage = () => {
                         {errorMsg && <div style={{ color: 'hsl(var(--danger))', fontSize: '0.875rem' }}>{errorMsg}</div>}
 
                         <div className="form-row" style={{ marginTop: '1rem' }}>
-                            <button type="button" onClick={isRescheduleFee ? () => navigate('/appointments') : handleCancel} disabled={processing} className="btn" style={{ flex: 1, border: '1px solid currentColor' }}>
-                                {isRescheduleFee ? 'Back' : 'Cancel'}
-                            </button>
+                            {isRescheduleFee ? (
+                                <button type="button" onClick={() => navigate('/appointments')} disabled={processing} className="btn" style={{ flex: 1, border: '1px solid currentColor' }}>
+                                    Back
+                                </button>
+                            ) : confirmingCancel ? (
+                                <div style={{ flex: 1, display: 'flex', gap: '0.5rem' }}>
+                                    <button type="button" onClick={handleCancel} disabled={processing} className="btn" style={{ flex: 1, background: 'hsl(var(--danger))', color: 'white' }}>
+                                        Confirm Release
+                                    </button>
+                                    <button type="button" onClick={() => setConfirmingCancel(false)} className="btn" style={{ border: '1px solid currentColor' }}>
+                                        Keep
+                                    </button>
+                                </div>
+                            ) : (
+                                <button type="button" onClick={() => setConfirmingCancel(true)} disabled={processing} className="btn" style={{ flex: 1, border: '1px solid currentColor' }}>
+                                    Cancel
+                                </button>
+                            )}
                             <button type="submit" disabled={!stripe || processing} className="btn btn-primary" style={{ flex: 1 }}>
                                 {processing ? 'Processing...' : (isRescheduleFee ? `Pay ₹${rescheduleFeeAmount.toFixed(2)} & Reschedule` : 'Pay & Confirm Booking')}
                             </button>
                         </div>
+
+                        {import.meta.env.DEV && (
+                            <button
+                                type="button"
+                                onClick={handleTestAutoConfirm}
+                                disabled={processing}
+                                className="btn btn-outline"
+                                style={{ width: '100%', borderStyle: 'dashed' }}
+                            >
+                                {processing ? 'Confirming...' : 'Test Mode: Auto-Confirm Payment (Skip Card)'}
+                            </button>
+                        )}
                     </form>
                 )}
             </div>

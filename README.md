@@ -168,6 +168,7 @@ aPPONIMENT_SYSTEM/
 │   ├── index.js            # All API routes, middleware (Helmet, CORS, JWT, Morgan)
 │   ├── db.js               # SQLite schema init + migrations + indexes
 │   ├── services/mailer.js  # Prototype Nodemailer service (Ethereal/console fallback)
+│   ├── tests/api.test.js   # Node integration & security test suite (`npm test`)
 │   ├── .env                # Secret config — NOT committed to git
 │   └── .env.example        # Safe template — committed to git ✅
 ├── .gitignore              # Excludes .env, *.db, node_modules, dist, logs…
@@ -182,7 +183,7 @@ aPPONIMENT_SYSTEM/
 |-------|-----------|
 | Frontend | React 19, React Router v7, Vite 7 |
 | Styling | Vanilla CSS with design tokens, dark mode, subtle animations |
-| Backend | Node.js, Express 4, Morgan (logging), Nodemailer (prototype email alerts) |
+| Backend | Node.js, Express 4, Morgan (logging), Nodemailer (prototype email alerts), `node:test` |
 | Database | SQLite3 with indexed schema and atomic transactions |
 | Auth | JWT (jsonwebtoken), scrypt password hashing |
 | Payments | Stripe (PaymentIntents, webhooks, INR currency) |

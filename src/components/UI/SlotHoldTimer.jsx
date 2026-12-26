@@ -1,39 +1,43 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 
 const SlotHoldTimer = ({ expiresAt, onExpire }) => {
-    const [timeLeft, setTimeLeft] = useState(0);
+    const [timeLeft, setTimeLeft] = useState(() => {
+        if (!expiresAt) return 0;
+        const dist = new Date(expiresAt).getTime() - Date.now();
+        return dist > 0 ? Math.floor(dist / 1000) : 0;
+    });
+    const onExpireRef = useRef(onExpire);
 
     useEffect(() => {
-        const calculateTime = () => {
-            const now = new Date().getTime();
-            return new Date(expiresAt).getTime() - now;
-        };
+        onExpireRef.current = onExpire;
+    }, [onExpire]);
 
-        const initialDist = calculateTime();
-        if (initialDist < 0) {
-            setTimeLeft(0);
-            if (onExpire) onExpire();
+    useEffect(() => {
+        if (!expiresAt) return;
+        const calculateTime = () => new Date(expiresAt).getTime() - Date.now();
+
+        if (calculateTime() <= 0) {
+            if (onExpireRef.current) onExpireRef.current();
             return;
         }
 
         const interval = setInterval(() => {
             const distance = calculateTime();
-
-            if (distance < 0) {
+            if (distance <= 0) {
                 clearInterval(interval);
                 setTimeLeft(0);
-                if (onExpire) onExpire();
+                if (onExpireRef.current) onExpireRef.current();
             } else {
                 setTimeLeft(Math.floor(distance / 1000));
             }
         }, 1000);
 
         return () => clearInterval(interval);
-    }, [expiresAt, onExpire]);
+    }, [expiresAt]);
 
     const minutes = Math.floor(timeLeft / 60);
     const seconds = timeLeft % 60;
-    const isWarning = timeLeft < 120; // under 2 mins
+    const isWarning = timeLeft < 120;
 
     if (timeLeft <= 0) return null;
 
@@ -49,7 +53,7 @@ const SlotHoldTimer = ({ expiresAt, onExpire }) => {
             marginBottom: '1rem',
             fontSize: '0.875rem'
         }}>
-            Slot reserved for {minutes}:{seconds < 10 ? '0' : ''}{seconds}
+            Slot held for {minutes}:{seconds < 10 ? `0${seconds}` : seconds}
         </div>
     );
 };

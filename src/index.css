@@ -18,6 +18,7 @@
   --text-main: 215 28% 17%;
   --text-muted: 215 16% 47%;
   --text-light: 210 20% 98%;
+  --border: 214 32% 91%;
 
   --success: 150 60% 40%;
   --warning: 35 90% 60%;
@@ -54,6 +55,7 @@
   --text-main: 210 40% 98%;
   --text-muted: 215 20% 65%;
   --text-light: 210 20% 98%;
+  --border: 217 33% 26%;
 
   --shadow-sm: 0 2px 4px rgba(0, 0, 0, 0.4);
   --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.5);
@@ -84,7 +86,7 @@ html {
 }
 
 body {
-  font-family: 'Inter', system-ui, -apple-system, sans-serif;
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
   background-color: hsl(var(--background));
   color: hsl(var(--text-main));
   line-height: 1.5;
@@ -166,10 +168,28 @@ button {
   animation: slideUp 0.4s ease-out;
 }
 
-.card:hover {
+.card--interactive:hover {
   transform: translateY(-4px);
   box-shadow: var(--shadow-lg);
   border-color: hsla(var(--primary), 0.3);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid hsl(var(--primary));
+  outline-offset: 2px;
+}
+
+@keyframes modalSlideIn {
+  from { opacity: 0; transform: translateY(16px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes spin {
+  to { transform: rotate(360deg); }
 }
 
 .dark .card {
@@ -846,12 +866,7 @@ tbody tr:hover {
   100% { background-position:0% 50%; }
 }
 .home-hero__heading-accent {
-  background: linear-gradient(135deg, hsl(var(--primary-dark)), hsl(var(--primary)), hsl(var(--secondary)));
-  background-size: 200% 200%;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  background-clip: text;
-  animation: gradientShift 5s ease-in-out infinite;
+  color: hsl(var(--primary));
 }
 .home-hero__subtext {
   font-size: 1.1rem;

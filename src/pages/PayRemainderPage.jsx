@@ -9,7 +9,7 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api
 const PayRemainderPage = () => {
     const { id } = useParams();
     const navigate = useNavigate();
-    const { currentUser, dispatch } = useApp();
+    const { authFetch, refreshData } = useApp();
     const { addToast } = useToast();
     
     const stripe = useStripe();
@@ -24,7 +24,7 @@ const PayRemainderPage = () => {
         const controller = new AbortController();
         const fetchDetails = async () => {
             try {
-                const res = await fetch(`${API_BASE}/appointments/${id}/payment`, {
+                const res = await authFetch(`${API_BASE}/appointments/${id}/payment`, {
                     signal: controller.signal
                 });
                 if (!res.ok) throw new Error('Failed to fetch appointment data');
@@ -48,7 +48,7 @@ const PayRemainderPage = () => {
         };
         fetchDetails();
         return () => controller.abort();
-    }, [id, navigate, addToast]);
+    }, [id, navigate, addToast, authFetch]);
 
     const handleSubmit = async (e) => {
         e.preventDefault();
@@ -58,10 +58,10 @@ const PayRemainderPage = () => {
         setProcessing(true);
 
         try {
-            const res = await fetch(`${API_BASE}/payments/pay-remainder`, {
+            const res = await authFetch(`${API_BASE}/payments/pay-remainder`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ appointment_id: id, user_id: currentUser?.id })
+                body: JSON.stringify({ appointment_id: id })
             });
 
             const data = await res.json();
@@ -76,10 +76,36 @@ const PayRemainderPage = () => {
                 setErrorMsg(error.message);
                 setProcessing(false);
             } else if (paymentIntent && paymentIntent.status === 'succeeded') {
+                await authFetch(`${API_BASE}/payments/confirm-intent`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ appointment_id: id, payment_intent_id: paymentIntent.id })
+                });
+                await refreshData();
                 addToast('Payment successful! Your balance is now zero.', 'success');
-                dispatch({ type: 'UPDATE_APPOINTMENT_STATUS', payload: { id, status: 'Confirmed' } });
-                navigate('/appointments'); 
+                navigate('/appointments');
             }
+        } catch (err) {
+            setErrorMsg(err.message);
+            setProcessing(false);
+        }
+    };
+
+    const handleTestAutoConfirm = async () => {
+        if (processing) return;
+        setErrorMsg('');
+        setProcessing(true);
+        try {
+            const res = await authFetch(`${API_BASE}/payments/test-auto-confirm`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ appointment_id: id, payment_type: 'remainder' })
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error || 'Auto-confirm failed');
+            await refreshData();
+            addToast('Test mode: Remainder payment auto-confirmed!', 'success');
+            navigate('/appointments');
         } catch (err) {
             setErrorMsg(err.message);
             setProcessing(false);
@@ -136,6 +162,18 @@ const PayRemainderPage = () => {
                             {processing ? 'Processing...' : `Pay ₹${appointment.balance_due.toFixed(2)}`}
                         </button>
                     </div>
+
+                    {import.meta.env.DEV && (
+                        <button
+                            type="button"
+                            onClick={handleTestAutoConfirm}
+                            disabled={processing}
+                            className="btn btn-outline"
+                            style={{ width: '100%', borderStyle: 'dashed' }}
+                        >
+                            {processing ? 'Confirming...' : 'Test Mode: Auto-Confirm Remainder (Skip Card)'}
+                        </button>
+                    )}
                 </form>
             </div>
         </div>
