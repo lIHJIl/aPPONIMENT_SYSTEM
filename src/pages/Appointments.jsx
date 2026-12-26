@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Plus, Trash2, CheckCircle, XCircle, Calendar, Clock } from 'lucide-react';
+import { Plus, Trash2, CheckCircle, XCircle, Calendar, Clock, CalendarClock, AlertTriangle, Phone } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import Modal from '../components/UI/Modal';
 import { format, parseISO, isSameMinute, addMinutes, parse, isWithinInterval } from 'date-fns';
@@ -12,6 +12,9 @@ const Appointments = () => {
     const navigate = useNavigate();
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [processing, setProcessing] = useState(false);
+    const [rescheduleTarget, setRescheduleTarget] = useState(null);
+    const [rescheduleData, setRescheduleData] = useState({ newDate: '', reason: '' });
+    const [rescheduleProcessing, setRescheduleProcessing] = useState(false);
 
     const [formData, setFormData] = useState({
         doctorId: '',
@@ -28,7 +31,58 @@ const Appointments = () => {
     }, [userRole, currentUser, isModalOpen]);
 
     const getDoctorName = (id) => state.doctors.find(d => d.id === id)?.name || 'Unknown Doctor';
-    const getPatientName = (id) => state.patients.find(p => p.id === id)?.name || 'Unknown Patient';
+    const getPatient = (id) => state.patients.find(p => p.id === id);
+    const getPatientName = (id) => getPatient(id)?.name || 'Unknown Patient';
+
+    const renderTimeSlots = (doctorId, selectedDateStr, onSelectSlot, excludeAppointmentId = null) => {
+        const slots = [];
+        const { workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration = 30 } = state.clinicSettings;
+        const dateStr = format(new Date(selectedDateStr), 'yyyy-MM-dd');
+
+        let start = parse(workingHoursStart, 'HH:mm', new Date(selectedDateStr));
+        const end = parse(workingHoursEnd, 'HH:mm', new Date(selectedDateStr));
+        const bStart = breakStart ? parse(breakStart, 'HH:mm', new Date(selectedDateStr)) : null;
+        const bEnd = breakEnd ? parse(breakEnd, 'HH:mm', new Date(selectedDateStr)) : null;
+
+        while (start < end) {
+            const timeStr = format(start, 'HH:mm');
+            const slotTimeISO = `${dateStr}T${timeStr}`;
+            const isBreak = bStart && bEnd && isWithinInterval(addMinutes(start, 1), { start: bStart, end: bEnd });
+            const isBooked = state.appointments.some(apt => {
+                if (apt.id === excludeAppointmentId) return false;
+                if (apt.doctorId !== doctorId || apt.status === 'Cancelled') return false;
+                const aptDate = new Date(apt.date);
+                const slotDate = new Date(slotTimeISO);
+                return Math.abs(slotDate - aptDate) < (slotDuration * 60 * 1000);
+            });
+            const isPast = new Date(slotTimeISO) < new Date();
+            const isDisabled = isBreak || isBooked || isPast;
+            const isSelected = selectedDateStr && format(new Date(selectedDateStr), 'HH:mm') === timeStr;
+
+            slots.push(
+                <button
+                    key={timeStr}
+                    type="button"
+                    disabled={isDisabled}
+                    onClick={() => onSelectSlot(slotTimeISO)}
+                    className={isDisabled ? '' : 'btn'}
+                    style={{
+                        padding: '0.5rem',
+                        fontSize: '0.875rem',
+                        borderRadius: '6px',
+                        backgroundColor: isSelected ? 'hsl(var(--primary))' : isDisabled ? 'hsla(var(--text-muted), 0.1)' : 'hsl(var(--surface))',
+                        color: isSelected ? 'white' : isDisabled ? 'hsl(var(--text-muted))' : 'hsl(var(--text-main))',
+                        border: isSelected ? 'none' : '1px solid hsla(var(--text-muted), 0.2)',
+                        cursor: isDisabled ? 'not-allowed' : 'pointer'
+                    }}
+                >
+                    {timeStr}
+                </button>
+            );
+            start = addMinutes(start, slotDuration);
+        }
+        return slots.length > 0 ? slots : <div style={{ gridColumn: 'span 4', textAlign: 'center', color: '#888' }}>No slots available. Check clinic settings.</div>;
+    };
 
     // ... (checkAvailability and handleSubmit remain same, just ensuring correct context usage)
     const checkAvailability = (doctorId, date) => {
@@ -88,7 +142,52 @@ const Appointments = () => {
     };
 
     const handleStatusChange = (id, status) => {
-        dispatch({ type: 'UPDATE_APPOINTMENT_STATUS', payload: { id, status } });
+        let reason = undefined;
+        if (status === 'Cancelled' && ['admin', 'staff'].includes(userRole)) {
+            reason = window.prompt('Optional reason for cancellation (sent to patient):') || 'Cancelled by clinic staff';
+        }
+        dispatch({ type: 'UPDATE_APPOINTMENT_STATUS', payload: { id, status, reason } });
+    };
+
+    const openRescheduleModal = (apt) => {
+        setRescheduleTarget(apt);
+        setRescheduleData({ newDate: '', reason: '' });
+    };
+
+    const handleRescheduleSubmit = async (e) => {
+        e.preventDefault();
+        if (!rescheduleTarget || !rescheduleData.newDate) return;
+        setRescheduleProcessing(true);
+        try {
+            const res = await dispatch({
+                type: 'RESCHEDULE_APPOINTMENT',
+                payload: { id: rescheduleTarget.id, newDate: rescheduleData.newDate, reason: rescheduleData.reason }
+            });
+            if (!res.ok) {
+                alert(res.error || 'Failed to reschedule appointment');
+                return;
+            }
+            if (res.requiresFee) {
+                const targetId = rescheduleTarget.id;
+                setRescheduleTarget(null);
+                navigate(`/payment/${targetId}?mode=reschedule&feeAmount=${res.feeAmount}&newDate=${encodeURIComponent(res.newDate)}`, {
+                    state: { feeAmount: res.feeAmount, newDate: res.newDate }
+                });
+                return;
+            }
+            setRescheduleTarget(null);
+        } catch (err) {
+            alert('Reschedule failed: ' + err.message);
+        } finally {
+            setRescheduleProcessing(false);
+        }
+    };
+
+    const handleAcknowledge = (id) => dispatch({ type: 'ACKNOWLEDGE_APPOINTMENT', payload: { id } });
+
+    const handlePatientCancel = (id) => {
+        if (!window.confirm('Cancel this appointment? If paid, a refund request will be sent to clinic admin.')) return;
+        dispatch({ type: 'PATIENT_CANCEL_APPOINTMENT', payload: { id } });
     };
 
     const handleDelete = (id) => {
@@ -147,6 +246,12 @@ const Appointments = () => {
         return new Date(b.date) - new Date(a.date);
     });
 
+    const pendingPatientChanges = userRole === 'patient'
+        ? sortedAppointments.filter(apt => apt.change_status === 'pending_patient_response')
+        : [];
+
+    const isWithin24h = (dateStr) => (new Date(dateStr).getTime() - Date.now()) <= 24 * 60 * 60 * 1000;
+
     return (
         <div>
             <div className="page-header">
@@ -159,6 +264,51 @@ const Appointments = () => {
                     New Appointment
                 </button>
             </div>
+
+            {pendingPatientChanges.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', marginBottom: '1.25rem' }}>
+                    {pendingPatientChanges.map(apt => (
+                        <div
+                            key={apt.id}
+                            className="card"
+                            style={{
+                                borderLeft: `6px solid ${apt.is_urgent ? 'hsl(var(--danger))' : 'hsl(var(--warning))'}`,
+                                background: apt.is_urgent ? 'hsla(var(--danger), 0.08)' : 'hsla(var(--warning), 0.08)'
+                            }}
+                        >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+                                <div>
+                                    <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: apt.is_urgent ? 'hsl(var(--danger))' : 'hsl(var(--warning))' }}>
+                                        <AlertTriangle size={18} />
+                                        {apt.is_urgent ? 'URGENT: Appointment Changed Before Travel' : 'Clinic Updated Your Appointment'}
+                                    </div>
+                                    <p style={{ margin: '0.3rem 0 0', fontSize: '0.9rem' }}>
+                                        Dr. {getDoctorName(apt.doctorId)} —{' '}
+                                        {apt.status === 'Cancelled'
+                                            ? `Cancelled (${format(parseISO(apt.date), 'MMM d, h:mm a')}).`
+                                            : `Moved from ${apt.previous_date ? format(parseISO(apt.previous_date), 'MMM d, h:mm a') : 'previous slot'} to ${format(parseISO(apt.date), 'MMM d, h:mm a')}.`}
+                                        {apt.change_reason ? ` Reason: ${apt.change_reason}` : ''}
+                                    </p>
+                                </div>
+                                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                                    <button className="btn btn-primary" onClick={() => handleAcknowledge(apt.id)} style={{ padding: '0.4rem 0.85rem', fontSize: '0.85rem' }}>
+                                        {apt.status === 'Cancelled' ? 'Acknowledge' : 'Accept New Time'}
+                                    </button>
+                                    {apt.status !== 'Cancelled' && (
+                                        <button
+                                            className="btn btn-outline"
+                                            onClick={() => handlePatientCancel(apt.id)}
+                                            style={{ padding: '0.4rem 0.85rem', fontSize: '0.85rem', borderColor: 'hsl(var(--danger))', color: 'hsl(var(--danger))' }}
+                                        >
+                                            Cancel{apt.amount_paid > 0 ? ' & Request Refund' : ''}
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            )}
 
             <div className="table-container" style={{ background: 'hsl(var(--surface))', borderRadius: '12px', boxShadow: 'var(--shadow-sm)' }}>
                 <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left' }}>
@@ -180,20 +330,58 @@ const Appointments = () => {
                                     <div style={{ fontSize: '0.875rem', color: 'hsl(var(--text-muted))', display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
                                         <Clock size={14} /> {format(parseISO(apt.date), 'p')}
                                     </div>
+                                    {apt.previous_date && (
+                                        <div style={{ fontSize: '0.75rem', color: 'hsl(var(--text-muted))', textDecoration: 'line-through' }}>
+                                            Was: {format(parseISO(apt.previous_date), 'MMM d, p')}
+                                        </div>
+                                    )}
                                 </td>
-                                <td style={{ padding: '1rem' }}>{getPatientName(apt.patientId)}</td>
+                                <td style={{ padding: '1rem' }}>
+                                    <div>{getPatientName(apt.patientId)}</div>
+                                    {['admin', 'staff'].includes(userRole) && apt.change_status === 'pending_patient_response' && getPatient(apt.patientId)?.phone && (
+                                        <div style={{ fontSize: '0.75rem', color: 'hsl(var(--danger))', display: 'flex', alignItems: 'center', gap: '0.25rem', marginTop: '0.2rem' }}>
+                                            <Phone size={12} /> {getPatient(apt.patientId).phone}
+                                        </div>
+                                    )}
+                                </td>
                                 <td style={{ padding: '1rem' }}>{getDoctorName(apt.doctorId)}</td>
                                 <td style={{ padding: '1rem' }}>
-                                    <span style={{
-                                        padding: '0.25rem 0.75rem',
-                                        borderRadius: '20px',
-                                        fontSize: '0.875rem',
-                                        fontWeight: 500,
-                                        backgroundColor: apt.status === 'Pending' ? '#fef3c7' : apt.status === 'Completed' ? '#dcfce7' : '#fee2e2',
-                                        color: apt.status === 'Pending' ? '#d97706' : apt.status === 'Completed' ? '#16a34a' : '#dc2626'
-                                    }}>
-                                        {apt.status}
-                                    </span>
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.3rem', alignItems: 'flex-start' }}>
+                                        <span style={{
+                                            padding: '0.25rem 0.75rem',
+                                            borderRadius: '20px',
+                                            fontSize: '0.875rem',
+                                            fontWeight: 500,
+                                            backgroundColor: apt.status === 'Pending' ? '#fef3c7' : apt.status === 'Completed' ? '#dcfce7' : '#fee2e2',
+                                            color: apt.status === 'Pending' ? '#d97706' : apt.status === 'Completed' ? '#16a34a' : '#dc2626'
+                                        }}>
+                                            {apt.status}
+                                        </span>
+                                        {apt.change_status === 'pending_patient_response' && (
+                                            <span style={{
+                                                padding: '0.15rem 0.5rem',
+                                                borderRadius: '12px',
+                                                fontSize: '0.72rem',
+                                                fontWeight: 600,
+                                                backgroundColor: apt.is_urgent ? '#fee2e2' : '#fef3c7',
+                                                color: apt.is_urgent ? '#dc2626' : '#b45309'
+                                            }}>
+                                                {apt.is_urgent ? 'URGENT: Unacknowledged' : 'Unacknowledged'}
+                                            </span>
+                                        )}
+                                        {apt.refund_status === 'requested' && (
+                                            <span style={{
+                                                padding: '0.15rem 0.5rem',
+                                                borderRadius: '12px',
+                                                fontSize: '0.72rem',
+                                                fontWeight: 600,
+                                                backgroundColor: '#ede9fe',
+                                                color: '#6d28d9'
+                                            }}>
+                                                Refund Requested
+                                            </span>
+                                        )}
+                                    </div>
                                 </td>
                                 <td style={{ padding: '1rem' }}>
                                     <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', alignItems: 'flex-start' }}>
@@ -218,11 +406,14 @@ const Appointments = () => {
                                     </div>
                                 </td>
                                 <td style={{ padding: '1rem' }}>
-                                    <div style={{ display: 'flex', gap: '0.5rem' }}>
+                                    <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
                                         {['admin', 'staff'].includes(userRole) && (
                                             <>
                                                 {apt.status === 'Pending' && (
                                                     <>
+                                                        <button title="Reschedule" onClick={() => openRescheduleModal(apt)} className="btn" style={{ padding: '0.25rem', color: 'hsl(var(--primary))' }}>
+                                                            <CalendarClock size={18} />
+                                                        </button>
                                                         <button title="Complete" onClick={() => handleStatusChange(apt.id, 'Completed')} className="btn" style={{ padding: '0.25rem', color: 'hsl(var(--success))' }}>
                                                             <CheckCircle size={18} />
                                                         </button>
@@ -240,6 +431,16 @@ const Appointments = () => {
                                                     </button>
                                                 )}
                                             </>
+                                        )}
+                                        {userRole === 'patient' && apt.status === 'Pending' && apt.booking_status === 'confirmed' && (
+                                            <button
+                                                type="button"
+                                                onClick={() => openRescheduleModal(apt)}
+                                                className="btn"
+                                                style={{ padding: '0.25rem 0.6rem', fontSize: '0.75rem', border: '1px solid hsl(var(--primary))', color: 'hsl(var(--primary))', borderRadius: '6px' }}
+                                            >
+                                                <CalendarClock size={14} /> Reschedule
+                                            </button>
                                         )}
                                     </div>
                                 </td>
@@ -303,60 +504,7 @@ const Appointments = () => {
                         <div style={{ marginBottom: '1rem' }}>
                             <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 500 }}>Select Time Slot ({state.clinicSettings.slotDuration || 30} mins)</label>
                             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '0.5rem', maxHeight: '200px', overflowY: 'auto', padding: '0.5rem', border: '1px solid #eee', borderRadius: '8px' }}>
-                                {(() => {
-                                    const slots = [];
-                                    const { workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration = 30 } = state.clinicSettings;
-                                    const dateStr = format(new Date(formData.date), 'yyyy-MM-dd');
-
-                                    let start = parse(workingHoursStart, 'HH:mm', new Date(formData.date));
-                                    const end = parse(workingHoursEnd, 'HH:mm', new Date(formData.date));
-                                    const bStart = breakStart ? parse(breakStart, 'HH:mm', new Date(formData.date)) : null;
-                                    const bEnd = breakEnd ? parse(breakEnd, 'HH:mm', new Date(formData.date)) : null;
-
-                                    while (start < end) {
-                                        const timeStr = format(start, 'HH:mm');
-                                        const slotTimeISO = `${dateStr}T${timeStr}`; // Construct ISO string manually to match format
-
-                                        // Check Availability
-                                        const isBreak = bStart && bEnd && isWithinInterval(addMinutes(start, 1), { start: bStart, end: bEnd });
-
-                                        const isBooked = state.appointments.some(apt => {
-                                            if (apt.doctorId !== formData.doctorId || apt.status === 'Cancelled') return false;
-                                            const aptDate = new Date(apt.date);
-                                            const slotDate = new Date(slotTimeISO);
-                                            // Check for exact match or overlap
-                                            return Math.abs(slotDate - aptDate) < (slotDuration * 60 * 1000);
-                                        });
-
-                                        const isPast = new Date(slotTimeISO) < new Date();
-                                        const isDisabled = isBreak || isBooked || isPast;
-                                        const isSelected = formData.date && format(new Date(formData.date), 'HH:mm') === timeStr;
-
-                                        slots.push(
-                                            <button
-                                                key={timeStr}
-                                                type="button"
-                                                disabled={isDisabled}
-                                                onClick={() => setFormData({ ...formData, date: slotTimeISO })}
-                                                className={isDisabled ? '' : 'btn'}
-                                                style={{
-                                                    padding: '0.5rem',
-                                                    fontSize: '0.875rem',
-                                                    borderRadius: '6px',
-                                                    backgroundColor: isSelected ? 'hsl(var(--primary))' : isDisabled ? 'hsla(var(--text-muted), 0.1)' : 'hsl(var(--surface))',
-                                                    color: isSelected ? 'white' : isDisabled ? 'hsl(var(--text-muted))' : 'hsl(var(--text-main))',
-                                                    border: isSelected ? 'none' : '1px solid hsla(var(--text-muted), 0.2)',
-                                                    cursor: isDisabled ? 'not-allowed' : 'pointer'
-                                                }}
-                                            >
-                                                {timeStr}
-                                            </button>
-                                        );
-
-                                        start = addMinutes(start, slotDuration);
-                                    }
-                                    return slots.length > 0 ? slots : <div style={{ gridColumn: 'span 4', textAlign: 'center', color: '#888' }}>No details available. Check clinic settings.</div>;
-                                })()}
+                                {renderTimeSlots(formData.doctorId, formData.date, (slotISO) => setFormData({ ...formData, date: slotISO }))}
                             </div>
                         </div>
                     )}
@@ -366,6 +514,76 @@ const Appointments = () => {
                         <button type="submit" disabled={processing} className="btn btn-primary" style={{ flex: 1 }}>{processing ? 'Reserving slot...' : 'Confirm Appointment'}</button>
                     </div>
                 </form>
+            </Modal>
+
+            <Modal
+                isOpen={Boolean(rescheduleTarget)}
+                onClose={() => setRescheduleTarget(null)}
+                title="Reschedule Appointment"
+            >
+                {rescheduleTarget && (
+                    <form onSubmit={handleRescheduleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+                        <div style={{ fontSize: '0.9rem', color: 'hsl(var(--text-muted))' }}>
+                            Current slot: <strong>{format(parseISO(rescheduleTarget.date), 'MMM d, yyyy p')}</strong> with Dr. {getDoctorName(rescheduleTarget.doctorId)}
+                        </div>
+
+                        {userRole === 'patient' && (
+                            <div style={{
+                                padding: '0.75rem',
+                                borderRadius: '8px',
+                                fontSize: '0.85rem',
+                                background: isWithin24h(rescheduleTarget.date) ? 'hsla(var(--warning), 0.12)' : 'hsla(var(--success), 0.12)',
+                                color: isWithin24h(rescheduleTarget.date) ? 'hsl(var(--warning))' : 'hsl(var(--success))',
+                                fontWeight: 500
+                            }}>
+                                {isWithin24h(rescheduleTarget.date)
+                                    ? `This appointment is within 24 hours. A ${state.clinicSettings.reschedulingFeePercent ?? 10}% rescheduling fee applies via Stripe.`
+                                    : 'More than 24 hours away — rescheduling is free.'}
+                            </div>
+                        )}
+
+                        <div>
+                            <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 500 }}>New Date</label>
+                            <input
+                                required
+                                type="date"
+                                min={new Date().toISOString().slice(0, 10)}
+                                value={rescheduleData.newDate ? format(new Date(rescheduleData.newDate), 'yyyy-MM-dd') : ''}
+                                onChange={(e) => setRescheduleData({ ...rescheduleData, newDate: e.target.value ? new Date(`${e.target.value}T00:00`).toISOString() : '' })}
+                                style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', border: '1px solid #ddd' }}
+                            />
+                        </div>
+
+                        {rescheduleData.newDate && (
+                            <div>
+                                <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 500 }}>Select New Time Slot</label>
+                                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '0.5rem', maxHeight: '200px', overflowY: 'auto', padding: '0.5rem', border: '1px solid #eee', borderRadius: '8px' }}>
+                                    {renderTimeSlots(rescheduleTarget.doctorId, rescheduleData.newDate, (slotISO) => setRescheduleData({ ...rescheduleData, newDate: slotISO }), rescheduleTarget.id)}
+                                </div>
+                            </div>
+                        )}
+
+                        {['admin', 'staff'].includes(userRole) && (
+                            <div>
+                                <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 500 }}>Reason for Change (sent to patient)</label>
+                                <input
+                                    type="text"
+                                    placeholder="e.g., Doctor emergency, clinic schedule update"
+                                    value={rescheduleData.reason}
+                                    onChange={(e) => setRescheduleData({ ...rescheduleData, reason: e.target.value })}
+                                    style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', border: '1px solid #ddd' }}
+                                />
+                            </div>
+                        )}
+
+                        <div className="form-row" style={{ marginTop: '0.5rem' }}>
+                            <button type="button" onClick={() => setRescheduleTarget(null)} className="btn" style={{ flex: 1, border: '1px solid #ddd' }}>Close</button>
+                            <button type="submit" disabled={rescheduleProcessing || !rescheduleData.newDate || rescheduleData.newDate.endsWith('T00:00:00.000Z')} className="btn btn-primary" style={{ flex: 1 }}>
+                                {rescheduleProcessing ? 'Processing...' : 'Confirm Reschedule'}
+                            </button>
+                        </div>
+                    </form>
+                )}
             </Modal>
         </div >
     );

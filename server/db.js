@@ -65,6 +65,7 @@ const initDb = () => {
         db.run("ALTER TABLE settings ADD COLUMN slotDuration INTEGER DEFAULT 30", (err) => { });
         db.run("ALTER TABLE settings ADD COLUMN defaultConsultationFee REAL DEFAULT 50.0", (err) => { });
         db.run("ALTER TABLE settings ADD COLUMN adminPassword TEXT DEFAULT 'admin'", (err) => { });
+        db.run("ALTER TABLE settings ADD COLUMN reschedulingFeePercent REAL DEFAULT 10.0", (err) => { });
 
         // Patients table migrations (email & password added later)
         db.run("ALTER TABLE patients ADD COLUMN email TEXT", (err) => { });
@@ -75,6 +76,14 @@ const initDb = () => {
         db.run("ALTER TABLE appointments ADD COLUMN booking_status TEXT NOT NULL DEFAULT 'pending_payment'", () => { });
         db.run("ALTER TABLE appointments ADD COLUMN total_fee REAL NOT NULL DEFAULT 0.0", () => { });
         db.run("ALTER TABLE appointments ADD COLUMN amount_paid REAL NOT NULL DEFAULT 0.0", () => { });
+        // Appointment change-tracking & pre-travel notification columns
+        db.run("ALTER TABLE appointments ADD COLUMN previous_date TEXT", () => { });
+        db.run("ALTER TABLE appointments ADD COLUMN change_status TEXT NOT NULL DEFAULT 'none'", () => { });
+        db.run("ALTER TABLE appointments ADD COLUMN change_reason TEXT", () => { });
+        db.run("ALTER TABLE appointments ADD COLUMN changed_by TEXT", () => { });
+        db.run("ALTER TABLE appointments ADD COLUMN is_urgent INTEGER NOT NULL DEFAULT 0", () => { });
+        db.run("ALTER TABLE appointments ADD COLUMN acknowledged_at TEXT", () => { });
+        db.run("ALTER TABLE appointments ADD COLUMN refund_status TEXT NOT NULL DEFAULT 'none'", () => { });
         // NOTE: balance_due is computed in JS as (total_fee - amount_paid); no virtual column needed
         db.run("ALTER TABLE doctors ADD COLUMN consultation_fee REAL NOT NULL DEFAULT 50.0", () => { });
 
@@ -101,6 +110,21 @@ const initDb = () => {
             created_at TEXT NOT NULL DEFAULT (datetime('now')),
             FOREIGN KEY (appointment_id) REFERENCES appointments(id) ON DELETE CASCADE
         )`);
+        db.run("ALTER TABLE slot_holds ADD COLUMN pending_new_date TEXT", () => { });
+
+        db.run(`CREATE TABLE IF NOT EXISTS notifications (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            appointment_id TEXT,
+            type TEXT NOT NULL,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            is_urgent INTEGER NOT NULL DEFAULT 0,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT (datetime('now')),
+            FOREIGN KEY (appointment_id) REFERENCES appointments(id) ON DELETE CASCADE
+        )`);
+        db.run('CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(user_id, is_read)');
 
         // Indexes for performance
         db.run('CREATE INDEX IF NOT EXISTS idx_appointments_doctor_date ON appointments(doctorId, date)');

@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { NavLink } from 'react-router-dom';
 import { LayoutDashboard, Calendar, Users, Stethoscope, Settings, Moon, Sun, X, LogOut } from 'lucide-react';
 import ClinicClock from '../UI/ClinicClock';
+import NotificationBell from '../UI/NotificationBell';
 
 const Sidebar = ({ isOpen, onClose }) => {
     const { darkMode, toggleTheme, userRole, logout } = useApp();
@@ -63,6 +64,7 @@ const Sidebar = ({ isOpen, onClose }) => {
             </nav>
 
             <div style={{ marginTop: 'auto', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                {userRole === 'patient' && <NotificationBell onNavigate={onClose} />}
                 <ClinicClock />
                 <button
                     onClick={() => {

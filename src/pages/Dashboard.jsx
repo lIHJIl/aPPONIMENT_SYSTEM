@@ -1,5 +1,5 @@
 import React from 'react';
-import { Users, Stethoscope, Calendar, Clock, Plus, History, Activity, ChevronRight, User } from 'lucide-react';
+import { Users, Stethoscope, Calendar, Clock, Plus, History, Activity, ChevronRight, User, AlertTriangle, Phone } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { format, isToday, parseISO, isFuture } from 'date-fns';
 import { useNavigate } from 'react-router-dom';
@@ -15,7 +15,7 @@ const Dashboard = () => {
 };
 
 const PatientDashboard = () => {
-    const { state, currentUser } = useApp();
+    const { state, currentUser, dispatch } = useApp();
     const navigate = useNavigate();
 
     // Secure fallback: If no user is logged in (e.g., refresh), redirect or show empty state
@@ -27,9 +27,19 @@ const PatientDashboard = () => {
         .filter(apt => apt.patientId === currentPatientId)
         .sort((a, b) => new Date(a.date) - new Date(b.date));
 
+    const pendingChanges = myAppointments.filter(apt => apt.change_status === 'pending_patient_response');
     const upcomingAppointment = myAppointments.find(apt => isFuture(parseISO(apt.date)) && apt.status !== 'Cancelled');
 
     const getDoctorName = (id) => state.doctors.find(d => d.id === id)?.name || 'Unknown Doctor';
+
+    const handleAcknowledge = async (id) => {
+        await dispatch({ type: 'ACKNOWLEDGE_APPOINTMENT', payload: { id } });
+    };
+
+    const handlePatientCancel = async (id) => {
+        if (!window.confirm('Cancel this appointment? If paid, a refund request will be sent to clinic admin.')) return;
+        await dispatch({ type: 'PATIENT_CANCEL_APPOINTMENT', payload: { id } });
+    };
 
     return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--spacing-xl)' }}>
@@ -90,6 +100,52 @@ const PatientDashboard = () => {
                 }} />
             </div>
 
+            {/* Pre-Travel Appointment Change Alert Banner */}
+            {pendingChanges.length > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+                    {pendingChanges.map(apt => (
+                        <div
+                            key={apt.id}
+                            className="card"
+                            style={{
+                                borderLeft: `6px solid ${apt.is_urgent ? 'hsl(var(--danger))' : 'hsl(var(--warning))'}`,
+                                background: apt.is_urgent ? 'hsla(var(--danger), 0.08)' : 'hsla(var(--warning), 0.08)'
+                            }}
+                        >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '1rem', flexWrap: 'wrap' }}>
+                                <div>
+                                    <div style={{ fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem', color: apt.is_urgent ? 'hsl(var(--danger))' : 'hsl(var(--warning))' }}>
+                                        <AlertTriangle size={18} />
+                                        {apt.is_urgent ? 'URGENT: Appointment Changed Before Travel' : 'Appointment Updated by Clinic'}
+                                    </div>
+                                    <p style={{ margin: '0.4rem 0 0', fontSize: '0.95rem' }}>
+                                        Dr. {getDoctorName(apt.doctorId)} —{' '}
+                                        {apt.status === 'Cancelled'
+                                            ? `Cancelled (was ${format(parseISO(apt.date), 'MMM d, h:mm a')}).`
+                                            : `Moved from ${apt.previous_date ? format(parseISO(apt.previous_date), 'MMM d, h:mm a') : 'previous slot'} to ${format(parseISO(apt.date), 'MMM d, h:mm a')}.`}
+                                        {apt.change_reason ? ` Reason: ${apt.change_reason}` : ''}
+                                    </p>
+                                </div>
+                                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                                    <button className="btn btn-primary" onClick={() => handleAcknowledge(apt.id)} style={{ padding: '0.45rem 0.9rem', fontSize: '0.85rem' }}>
+                                        {apt.status === 'Cancelled' ? 'Acknowledge' : 'Accept New Time'}
+                                    </button>
+                                    {apt.status !== 'Cancelled' && (
+                                        <button
+                                            className="btn btn-outline"
+                                            onClick={() => handlePatientCancel(apt.id)}
+                                            style={{ padding: '0.45rem 0.9rem', fontSize: '0.85rem', borderColor: 'hsl(var(--danger))', color: 'hsl(var(--danger))' }}
+                                        >
+                                            Cancel{apt.amount_paid > 0 ? ' & Request Refund' : ''}
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            )}
+
             {/* Main Content Grid */}
             <div className="grid-cols-2" style={{ gap: 'var(--spacing-lg)' }}>
                 {/* Left Column: Upcoming & Actions */}
@@ -144,8 +200,8 @@ const PatientDashboard = () => {
                                     </div>
                                 </div>
                                 <div style={{ display: 'flex', gap: '1rem' }}>
-                                    <button className="btn btn-outline" style={{ width: '100%' }}>Reschedule</button>
-                                    <button className="btn btn-outline" style={{ width: '100%', borderColor: 'hsl(var(--danger))', color: 'hsl(var(--danger))' }}>Cancel</button>
+                                    <button onClick={() => navigate('/appointments')} className="btn btn-outline" style={{ width: '100%' }}>Reschedule</button>
+                                    <button onClick={() => navigate('/appointments')} className="btn btn-outline" style={{ width: '100%', borderColor: 'hsl(var(--danger))', color: 'hsl(var(--danger))' }}>Manage / Cancel</button>
                                 </div>
                             </div>
                         ) : (
@@ -192,8 +248,11 @@ const StaffDashboard = () => {
         .filter(apt => isToday(parseISO(apt.date)))
         .sort((a, b) => new Date(a.date) - new Date(b.date));
 
+    const unacknowledgedChanges = state.appointments.filter(apt => apt.change_status === 'pending_patient_response');
+
     const getDoctorName = (id) => state.doctors.find(d => d.id === id)?.name || 'Unknown';
-    const getPatientName = (id) => state.patients.find(p => p.id === id)?.name || 'Unknown';
+    const getPatient = (id) => state.patients.find(p => p.id === id);
+    const getPatientName = (id) => getPatient(id)?.name || 'Unknown';
 
     return (
         <div>
@@ -229,6 +288,33 @@ const StaffDashboard = () => {
                     </div>
                 ))}
             </div>
+
+            {unacknowledgedChanges.length > 0 && (
+                <div className="card" style={{ marginBottom: 'var(--spacing-lg)', borderLeft: '6px solid hsl(var(--danger))', background: 'hsla(var(--danger), 0.06)' }}>
+                    <h3 style={{ fontSize: '1.1rem', fontWeight: 700, color: 'hsl(var(--danger))', display: 'flex', alignItems: 'center', gap: '0.5rem', marginBottom: '0.75rem' }}>
+                        <AlertTriangle size={18} />
+                        Unacknowledged Appointment Changes ({unacknowledgedChanges.length})
+                    </h3>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+                        {unacknowledgedChanges.map(apt => {
+                            const patient = getPatient(apt.patientId);
+                            return (
+                                <div key={apt.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem', fontSize: '0.9rem' }}>
+                                    <span>
+                                        <strong>{patient?.name || 'Unknown'}</strong> — {apt.status === 'Cancelled' ? 'Cancelled' : `Moved to ${format(parseISO(apt.date), 'MMM d, h:mm a')}`}
+                                        {apt.is_urgent ? ' (URGENT)' : ''}
+                                    </span>
+                                    {patient?.phone && (
+                                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.35rem', color: 'hsl(var(--text-main))', fontWeight: 600 }}>
+                                            <Phone size={14} /> Call: {patient.phone}
+                                        </span>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                </div>
+            )}
 
             <div className="grid-cols-2">
 

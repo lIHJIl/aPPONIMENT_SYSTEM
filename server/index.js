@@ -10,6 +10,7 @@ const rateLimit = require('express-rate-limit');
 const jwt = require('jsonwebtoken');
 
 const morgan = require('morgan');
+const { sendAppointmentEmail } = require('./services/mailer');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'aPPONIMENT_SYSTEM_SUPER_SECRET';
 
@@ -54,31 +55,35 @@ app.post('/api/payments/webhook', express.raw({ type: 'application/json' }), asy
 
     if (event.type === 'payment_intent.succeeded') {
         const paymentIntent = event.data.object;
-        const { appointment_id, user_id, payment_type } = paymentIntent.metadata;
+        const { appointment_id, user_id, payment_type, new_date } = paymentIntent.metadata;
         const amount = paymentIntent.amount_received;
 
         db.serialize(() => {
             db.run(`UPDATE payments SET status = 'succeeded', stripe_charge_id = ? WHERE stripe_payment_intent_id = ?`,
                 [paymentIntent.latest_charge, paymentIntent.id]);
 
-            db.get(`SELECT total_fee, amount_paid, payment_status FROM appointments WHERE id = ?`, [appointment_id], (err, row) => {
-                if (row) {
-                    const newAmountPaid = row.amount_paid + (amount / 100);
-                    let newPaymentStatus = row.payment_status;
-                    let newBookingStatus = 'confirmed';
+            if (payment_type === 'reschedule_fee' && new_date) {
+                completeRescheduleWithFee(appointment_id, new_date);
+            } else {
+                db.get(`SELECT total_fee, amount_paid, payment_status FROM appointments WHERE id = ?`, [appointment_id], (err, row) => {
+                    if (row) {
+                        const newAmountPaid = row.amount_paid + (amount / 100);
+                        let newPaymentStatus = row.payment_status;
+                        let newBookingStatus = 'confirmed';
 
-                    if (payment_type === 'full' || newAmountPaid >= row.total_fee) {
-                        newPaymentStatus = 'paid';
-                    } else if (payment_type === 'partial') {
-                        newPaymentStatus = 'partial';
+                        if (payment_type === 'full' || newAmountPaid >= row.total_fee) {
+                            newPaymentStatus = 'paid';
+                        } else if (payment_type === 'partial') {
+                            newPaymentStatus = 'partial';
+                        }
+
+                        db.run(`UPDATE appointments SET amount_paid = ?, payment_status = ?, booking_status = ? WHERE id = ?`,
+                            [newAmountPaid, newPaymentStatus, newBookingStatus, appointment_id]);
                     }
+                });
 
-                    db.run(`UPDATE appointments SET amount_paid = ?, payment_status = ?, booking_status = ? WHERE id = ?`,
-                        [newAmountPaid, newPaymentStatus, newBookingStatus, appointment_id]);
-                }
-            });
-
-            db.run(`DELETE FROM slot_holds WHERE appointment_id = ?`, [appointment_id]);
+                db.run(`DELETE FROM slot_holds WHERE appointment_id = ?`, [appointment_id]);
+            }
         });
     } else if (event.type === 'payment_intent.payment_failed') {
         const paymentIntent = event.data.object;
@@ -90,6 +95,66 @@ app.post('/api/payments/webhook', express.raw({ type: 'application/json' }), asy
 });
 
 app.use(express.json());
+
+// --- Appointment Change & Notification Helpers ---
+const isUrgentChange = (dateStr) => {
+    if (!dateStr) return 0;
+    const target = new Date(dateStr);
+    if (isNaN(target.getTime())) return 0;
+    const now = new Date();
+    const diffMs = target.getTime() - now.getTime();
+    const sameDay = target.toDateString() === now.toDateString();
+    return (sameDay || (diffMs <= 2 * 60 * 60 * 1000 && diffMs >= -60 * 60 * 1000)) ? 1 : 0;
+};
+
+const isWithin24Hours = (dateStr) => {
+    const target = new Date(dateStr);
+    if (isNaN(target.getTime())) return false;
+    return (target.getTime() - Date.now()) <= 24 * 60 * 60 * 1000;
+};
+
+const formatDisplayDate = (dateStr) => {
+    const d = new Date(dateStr);
+    return isNaN(d.getTime()) ? dateStr : d.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+};
+
+const createNotificationAndEmail = ({ userId, appointmentId, type, title, message, isUrgent = 0 }) => {
+    const notifId = uuidv4();
+    db.run(
+        `INSERT INTO notifications (id, user_id, appointment_id, type, title, message, is_urgent, is_read) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+        [notifId, userId, appointmentId, type, title, message, isUrgent ? 1 : 0]
+    );
+
+    db.get(`SELECT name, email FROM patients WHERE id = ?`, [userId], (err, patient) => {
+        if (!err && patient && patient.email) {
+            const subject = isUrgent ? `[URGENT] ${title}` : title;
+            const text = `Hello ${patient.name || 'Patient'},\n\n${message}\n\nPlease log in to MediCare Clinic to view or respond to your appointment.\n`;
+            sendAppointmentEmail({ to: patient.email, subject, text });
+        }
+    });
+};
+
+const completeRescheduleWithFee = (appointmentId, newDate) => {
+    db.get(`SELECT * FROM appointments WHERE id = ?`, [appointmentId], (err, apt) => {
+        if (err || !apt || apt.date === newDate) return;
+        const nowIso = new Date().toISOString();
+        db.run(
+            `UPDATE appointments SET previous_date = ?, date = ?, changed_by = 'patient', change_status = 'acknowledged', acknowledged_at = ?, is_urgent = 0 WHERE id = ?`,
+            [apt.date, newDate, nowIso, appointmentId],
+            () => {
+                db.run(`DELETE FROM slot_holds WHERE appointment_id = ?`, [appointmentId]);
+                createNotificationAndEmail({
+                    userId: apt.patientId,
+                    appointmentId,
+                    type: 'rescheduled',
+                    title: 'Appointment Rescheduled',
+                    message: `Your appointment has been rescheduled from ${formatDisplayDate(apt.date)} to ${formatDisplayDate(newDate)} (rescheduling fee paid).`,
+                    isUrgent: 0
+                });
+            }
+        );
+    });
+};
 
 // --- Security Helpers ---
 const hashPassword = (password) => {
@@ -389,6 +454,78 @@ app.post('/api/payments/pay-remainder', requireAuth, (req, res) => {
     });
 });
 
+app.post('/api/payments/create-reschedule-intent', requireAuth, (req, res) => {
+    const { appointment_id } = req.body;
+    const userId = req.user.id;
+    if (!userId) return res.status(401).json({ error: 'Unauthorized' });
+
+    db.get("SELECT * FROM appointments WHERE id = ? AND patientId = ?", [appointment_id, userId], (err, appointment) => {
+        if (err || !appointment) return res.status(404).json({ error: 'Appointment not found.' });
+        if (appointment.booking_status !== 'confirmed' || appointment.status !== 'Pending') {
+            return res.status(400).json({ error: 'Only confirmed pending appointments can be rescheduled.' });
+        }
+
+        db.get("SELECT * FROM slot_holds WHERE appointment_id = ?", [appointment_id], (err, hold) => {
+            if (err) return res.status(500).json({ error: err.message });
+            if (!hold || !hold.pending_new_date || new Date() > new Date(hold.expires_at)) {
+                return res.status(410).json({ error: 'Reschedule hold expired. Please select a slot again.' });
+            }
+
+            db.get("SELECT defaultConsultationFee, reschedulingFeePercent FROM settings WHERE id = 1", (err, settingsRow) => {
+                const feePercent = settingsRow?.reschedulingFeePercent != null ? settingsRow.reschedulingFeePercent : 10;
+                db.get("SELECT consultation_fee FROM doctors WHERE id = ?", [appointment.doctorId], async (err, doctor) => {
+                    const baseFee = doctor?.consultation_fee ?? appointment.total_fee ?? settingsRow?.defaultConsultationFee ?? 50;
+                    const feeAmount = Math.max(1, Math.round((baseFee * (feePercent / 100)) * 100) / 100);
+                    const amountCents = Math.round(feeAmount * 100);
+
+                    try {
+                        const paymentIntent = await stripe.paymentIntents.create({
+                            amount: amountCents,
+                            currency: 'inr',
+                            metadata: {
+                                appointment_id,
+                                user_id: userId,
+                                payment_type: 'reschedule_fee',
+                                new_date: hold.pending_new_date
+                            }
+                        });
+
+                        const paymentId = uuidv4();
+                        db.run(
+                            `INSERT INTO payments (id, appointment_id, user_id, stripe_payment_intent_id, amount, payment_type) VALUES (?, ?, ?, ?, ?, 'reschedule_fee')`,
+                            [paymentId, appointment_id, userId, paymentIntent.id, feeAmount],
+                            (err) => {
+                                if (err) return res.status(500).json({ error: err.message });
+                                res.json({ client_secret: paymentIntent.client_secret, payment_id: paymentId, fee_amount: feeAmount, new_date: hold.pending_new_date });
+                            }
+                        );
+                    } catch (e) {
+                        res.status(500).json({ error: e.message });
+                    }
+                });
+            });
+        });
+    });
+});
+
+app.post('/api/payments/confirm-reschedule', requireAuth, async (req, res) => {
+    const { appointment_id, payment_intent_id } = req.body;
+    if (!appointment_id || !payment_intent_id) {
+        return res.status(400).json({ error: 'appointment_id and payment_intent_id are required.' });
+    }
+    try {
+        const pi = await stripe.paymentIntents.retrieve(payment_intent_id);
+        if (pi.status !== 'succeeded' || pi.metadata?.appointment_id !== appointment_id || pi.metadata?.payment_type !== 'reschedule_fee') {
+            return res.status(400).json({ error: 'Payment not completed or mismatched.' });
+        }
+        db.run(`UPDATE payments SET status = 'succeeded', stripe_charge_id = ? WHERE stripe_payment_intent_id = ?`, [pi.latest_charge, pi.id]);
+        completeRescheduleWithFee(appointment_id, pi.metadata.new_date);
+        res.json({ success: true, new_date: pi.metadata.new_date });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
 app.get('/api/appointments/:id/payment', (req, res) => {
     db.get("SELECT * FROM appointments WHERE id = ?", [req.params.id], (err, appointment) => {
         if (err || !appointment) return res.status(404).json({ error: "Not found" });
@@ -409,13 +546,223 @@ app.get('/api/appointments/:id/payment', (req, res) => {
     });
 });
 
-app.put('/api/appointments/:id/status', (req, res) => {
-    const { status } = req.body;
-    db.run(`UPDATE appointments SET status = ? WHERE id = ?`,
-        [status, req.params.id],
+app.put('/api/appointments/:id/status', requireAuth, (req, res) => {
+    const { status, reason } = req.body;
+    const aptId = req.params.id;
+
+    db.get(`SELECT * FROM appointments WHERE id = ?`, [aptId], (err, apt) => {
+        if (err || !apt) return res.status(404).json({ error: 'Appointment not found.' });
+        if (req.user.role !== 'admin' && apt.patientId !== req.user.id) {
+            return res.status(403).json({ error: 'Forbidden' });
+        }
+
+        if (req.user.role === 'admin' && status === 'Cancelled' && apt.booking_status === 'confirmed') {
+            const urgent = isUrgentChange(apt.date);
+            db.run(
+                `UPDATE appointments SET status = 'Cancelled', booking_status = 'cancelled', changed_by = 'admin', change_status = 'pending_patient_response', change_reason = ?, is_urgent = ?, acknowledged_at = NULL WHERE id = ?`,
+                [reason || 'Cancelled by clinic staff', urgent, aptId],
+                function (err) {
+                    if (err) return res.status(500).json({ error: err.message });
+                    createNotificationAndEmail({
+                        userId: apt.patientId,
+                        appointmentId: aptId,
+                        type: 'cancelled',
+                        title: 'Confirmed Appointment Cancelled',
+                        message: `Your confirmed appointment on ${formatDisplayDate(apt.date)} was cancelled by the clinic.${reason ? ` Reason: ${reason}` : ''} Please acknowledge and check refund eligibility.`,
+                        isUrgent: urgent
+                    });
+                    res.json({ id: aptId, status, booking_status: 'cancelled', change_status: 'pending_patient_response', is_urgent: urgent });
+                }
+            );
+            return;
+        }
+
+        db.run(`UPDATE appointments SET status = ? WHERE id = ?`,
+            [status, aptId],
+            function (err) {
+                if (err) return res.status(500).json({ error: err.message });
+                res.json({ id: aptId, status });
+            }
+        );
+    });
+});
+
+app.put('/api/appointments/:id/reschedule', requireAuth, (req, res) => {
+    const { newDate, reason } = req.body;
+    const aptId = req.params.id;
+    if (!newDate || isNaN(new Date(newDate).getTime())) {
+        return res.status(400).json({ error: 'Valid newDate is required.' });
+    }
+
+    db.get(`SELECT * FROM appointments WHERE id = ?`, [aptId], (err, apt) => {
+        if (err || !apt) return res.status(404).json({ error: 'Appointment not found.' });
+
+        const isAdmin = req.user.role === 'admin';
+        if (!isAdmin && apt.patientId !== req.user.id) {
+            return res.status(403).json({ error: 'Forbidden' });
+        }
+        if (apt.status === 'Cancelled' || apt.status === 'Completed') {
+            return res.status(400).json({ error: `Cannot reschedule a ${apt.status} appointment.` });
+        }
+        if (!isAdmin && apt.booking_status !== 'confirmed') {
+            return res.status(400).json({ error: 'Only confirmed appointments can be rescheduled.' });
+        }
+        if (apt.date === newDate) {
+            return res.status(400).json({ error: 'New slot must be different from current slot.' });
+        }
+
+        // Check slot availability
+        db.get(
+            `SELECT id FROM appointments WHERE doctorId = ? AND date = ? AND status != 'Cancelled' AND id != ?`,
+            [apt.doctorId, newDate, aptId],
+            (err, conflict) => {
+                if (err) return res.status(500).json({ error: err.message });
+                if (conflict) return res.status(409).json({ error: 'Selected time slot is already booked.' });
+
+                if (isAdmin) {
+                    const urgent = isUrgentChange(apt.date);
+                    db.run(
+                        `UPDATE appointments SET previous_date = ?, date = ?, changed_by = 'admin', change_status = 'pending_patient_response', change_reason = ?, is_urgent = ?, acknowledged_at = NULL WHERE id = ?`,
+                        [apt.date, newDate, reason || 'Rescheduled by clinic staff', urgent, aptId],
+                        (err) => {
+                            if (err) return res.status(500).json({ error: err.message });
+                            createNotificationAndEmail({
+                                userId: apt.patientId,
+                                appointmentId: aptId,
+                                type: 'rescheduled',
+                                title: 'Confirmed Appointment Rescheduled',
+                                message: `Your appointment originally scheduled for ${formatDisplayDate(apt.date)} has been moved to ${formatDisplayDate(newDate)}.${reason ? ` Reason: ${reason}` : ''} Please accept the new time or cancel before travelling.`,
+                                isUrgent: urgent
+                            });
+                            res.json({
+                                id: aptId,
+                                date: newDate,
+                                previous_date: apt.date,
+                                change_status: 'pending_patient_response',
+                                is_urgent: urgent,
+                                changed_by: 'admin'
+                            });
+                        }
+                    );
+                    return;
+                }
+
+                // Patient self-reschedule: enforce 24-hour fee rule server-side
+                if (!isWithin24Hours(apt.date)) {
+                    const nowIso = new Date().toISOString();
+                    db.run(
+                        `UPDATE appointments SET previous_date = ?, date = ?, changed_by = 'patient', change_status = 'acknowledged', change_reason = ?, is_urgent = 0, acknowledged_at = ? WHERE id = ?`,
+                        [apt.date, newDate, reason || 'Rescheduled by patient (>24h free)', nowIso, aptId],
+                        (err) => {
+                            if (err) return res.status(500).json({ error: err.message });
+                            createNotificationAndEmail({
+                                userId: apt.patientId,
+                                appointmentId: aptId,
+                                type: 'rescheduled',
+                                title: 'Appointment Rescheduled',
+                                message: `Your appointment has been rescheduled from ${formatDisplayDate(apt.date)} to ${formatDisplayDate(newDate)} at no charge.`,
+                                isUrgent: 0
+                            });
+                            res.json({ id: aptId, date: newDate, previous_date: apt.date, requiresFee: false });
+                        }
+                    );
+                    return;
+                }
+
+                // Within 24h -> compute 10% (or configured %) of doctor's consultation_fee and hold slot
+                db.get("SELECT defaultConsultationFee, reschedulingFeePercent FROM settings WHERE id = 1", (err, settingsRow) => {
+                    const feePercent = settingsRow?.reschedulingFeePercent != null ? settingsRow.reschedulingFeePercent : 10;
+                    db.get("SELECT consultation_fee FROM doctors WHERE id = ?", [apt.doctorId], (err, doctor) => {
+                        const baseFee = doctor?.consultation_fee ?? apt.total_fee ?? settingsRow?.defaultConsultationFee ?? 50;
+                        const feeAmount = Math.max(1, Math.round((baseFee * (feePercent / 100)) * 100) / 100);
+                        const expiresAt = new Date(Date.now() + 10 * 60000).toISOString();
+                        const holdId = uuidv4();
+
+                        db.run(
+                            `INSERT INTO slot_holds (id, appointment_id, user_id, expires_at, pending_new_date)
+                             VALUES (?, ?, ?, ?, ?)
+                             ON CONFLICT(appointment_id) DO UPDATE SET expires_at = excluded.expires_at, pending_new_date = excluded.pending_new_date`,
+                            [holdId, aptId, req.user.id, expiresAt, newDate],
+                            (err) => {
+                                if (err) return res.status(500).json({ error: err.message });
+                                res.json({ requiresFee: true, feeAmount, feePercent, newDate, expiresAt });
+                            }
+                        );
+                    });
+                });
+            }
+        );
+    });
+});
+
+app.post('/api/appointments/:id/acknowledge', requireAuth, (req, res) => {
+    const aptId = req.params.id;
+    db.get(`SELECT * FROM appointments WHERE id = ?`, [aptId], (err, apt) => {
+        if (err || !apt) return res.status(404).json({ error: 'Appointment not found.' });
+        if (apt.patientId !== req.user.id && req.user.role !== 'admin') {
+            return res.status(403).json({ error: 'Forbidden' });
+        }
+        const nowIso = new Date().toISOString();
+        db.serialize(() => {
+            db.run(`UPDATE appointments SET change_status = 'acknowledged', acknowledged_at = ? WHERE id = ?`, [nowIso, aptId]);
+            db.run(`UPDATE notifications SET is_read = 1 WHERE appointment_id = ? AND user_id = ?`, [aptId, apt.patientId]);
+            res.json({ id: aptId, change_status: 'acknowledged', acknowledged_at: nowIso });
+        });
+    });
+});
+
+app.post('/api/appointments/:id/patient-cancel', requireAuth, (req, res) => {
+    const aptId = req.params.id;
+    db.get(`SELECT * FROM appointments WHERE id = ?`, [aptId], (err, apt) => {
+        if (err || !apt) return res.status(404).json({ error: 'Appointment not found.' });
+        if (apt.patientId !== req.user.id && req.user.role !== 'admin') {
+            return res.status(403).json({ error: 'Forbidden' });
+        }
+        const nowIso = new Date().toISOString();
+        const refundStatus = apt.amount_paid > 0 ? 'requested' : 'none';
+        db.serialize(() => {
+            db.run(
+                `UPDATE appointments SET status = 'Cancelled', booking_status = 'cancelled', change_status = 'acknowledged', acknowledged_at = ?, refund_status = ? WHERE id = ?`,
+                [nowIso, refundStatus, aptId]
+            );
+            db.run(`UPDATE notifications SET is_read = 1 WHERE appointment_id = ? AND user_id = ?`, [aptId, apt.patientId]);
+            res.json({ id: aptId, status: 'Cancelled', booking_status: 'cancelled', refund_status: refundStatus });
+        });
+    });
+});
+
+// --- Notifications API ---
+app.get('/api/notifications', requireAuth, (req, res) => {
+    const userId = req.user.role === 'admin' && req.query.user_id ? req.query.user_id : req.user.id;
+    if (!userId) return res.json([]);
+    db.all(
+        `SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 50`,
+        [userId],
+        (err, rows) => {
+            if (err) return res.status(500).json({ error: err.message });
+            res.json(rows || []);
+        }
+    );
+});
+
+app.put('/api/notifications/:id/read', requireAuth, (req, res) => {
+    db.run(
+        `UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`,
+        [req.params.id, req.user.id],
         function (err) {
             if (err) return res.status(500).json({ error: err.message });
-            res.json({ id: req.params.id, status });
+            res.json({ id: req.params.id, is_read: 1 });
+        }
+    );
+});
+
+app.put('/api/notifications/read-all', requireAuth, (req, res) => {
+    db.run(
+        `UPDATE notifications SET is_read = 1 WHERE user_id = ?`,
+        [req.user.id],
+        function (err) {
+            if (err) return res.status(500).json({ error: err.message });
+            res.json({ success: true });
         }
     );
 });
@@ -441,7 +788,7 @@ app.post('/api/admin/payments/:id/refund', requireAuth, requireAdmin, async (req
                         const newAmountPaid = Math.max(0, row.amount_paid - payment.amount);
                         let newPaymentStatus = newAmountPaid >= row.total_fee ? 'paid' : (newAmountPaid > 0 ? 'partial' : 'unpaid');
                         
-                        db.run(`UPDATE appointments SET amount_paid = ?, payment_status = ? WHERE id = ?`, 
+                        db.run(`UPDATE appointments SET amount_paid = ?, payment_status = ?, refund_status = 'refunded' WHERE id = ?`, 
                             [newAmountPaid, newPaymentStatus, payment.appointment_id]);
                     }
                 });
@@ -492,19 +839,20 @@ setInterval(() => {
 
 // --- Settings API ---
 app.get('/api/settings', (req, res) => {
-    db.get("SELECT name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee FROM settings WHERE id = 1", (err, row) => {
+    db.get("SELECT name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee, reschedulingFeePercent FROM settings WHERE id = 1", (err, row) => {
         if (err) return res.status(500).json({ error: err.message });
         res.json(row);
     });
 });
 
 app.put('/api/settings', requireAuth, requireAdmin, (req, res) => {
-    const { name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee } = req.body;
-    db.run(`UPDATE settings SET name = ?, workingHoursStart = ?, workingHoursEnd = ?, breakStart = ?, breakEnd = ?, slotDuration = ?, defaultConsultationFee = ? WHERE id = 1`,
-        [name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee],
+    const { name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee, reschedulingFeePercent } = req.body;
+    const feePct = reschedulingFeePercent != null ? Number(reschedulingFeePercent) : 10;
+    db.run(`UPDATE settings SET name = ?, workingHoursStart = ?, workingHoursEnd = ?, breakStart = ?, breakEnd = ?, slotDuration = ?, defaultConsultationFee = ?, reschedulingFeePercent = ? WHERE id = 1`,
+        [name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee, feePct],
         function (err) {
             if (err) return res.status(500).json({ error: err.message });
-            res.json({ name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee });
+            res.json({ name, workingHoursStart, workingHoursEnd, breakStart, breakEnd, slotDuration, defaultConsultationFee, reschedulingFeePercent: feePct });
         }
     );
 });

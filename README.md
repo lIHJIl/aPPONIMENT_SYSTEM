@@ -13,8 +13,9 @@
 
 | Area | Highlights |
 |------|-----------|
-| **Patients** | Sign-up, secure login (JWT), book appointments, pay full or partial via Stripe |
-| **Admin** | Manage doctors, patients, schedules, consultation fees, and clinic settings |
+| **Patients** | Sign-up, secure login (JWT), book appointments, self-reschedule (free >24h; 10% fee ≤24h), in-app + email pre-travel alerts, pay full or partial via Stripe |
+| **Admin** | Manage doctors, patients, schedules, consultation & rescheduling fees, reschedule/cancel with urgent unacknowledged tracking, and issue refunds |
+| **Notifications** | In-app notification bell + urgent pre-travel banners, prototype Nodemailer (Ethereal/console fallback), patient acknowledgment & refund-request flow |
 | **Payments** | Stripe-powered checkout with partial deposit & balance payment support |
 | **Security** | scrypt password hashing, JWT auth, Helmet headers, CORS lockdown, rate limiting |
 | **UI/UX** | Light/dark mode, responsive mobile layout, Toast notifications, subtle animations |
@@ -166,6 +167,7 @@ aPPONIMENT_SYSTEM/
 ├── server/                 # Node.js + Express backend
 │   ├── index.js            # All API routes, middleware (Helmet, CORS, JWT, Morgan)
 │   ├── db.js               # SQLite schema init + migrations + indexes
+│   ├── services/mailer.js  # Prototype Nodemailer service (Ethereal/console fallback)
 │   ├── .env                # Secret config — NOT committed to git
 │   └── .env.example        # Safe template — committed to git ✅
 ├── .gitignore              # Excludes .env, *.db, node_modules, dist, logs…
@@ -180,7 +182,7 @@ aPPONIMENT_SYSTEM/
 |-------|-----------|
 | Frontend | React 19, React Router v7, Vite 7 |
 | Styling | Vanilla CSS with design tokens, dark mode, subtle animations |
-| Backend | Node.js, Express 4, Morgan (logging) |
+| Backend | Node.js, Express 4, Morgan (logging), Nodemailer (prototype email alerts) |
 | Database | SQLite3 with indexed schema and atomic transactions |
 | Auth | JWT (jsonwebtoken), scrypt password hashing |
 | Payments | Stripe (PaymentIntents, webhooks, INR currency) |

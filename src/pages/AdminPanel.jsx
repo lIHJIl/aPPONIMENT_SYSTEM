@@ -113,6 +113,20 @@ const AdminPanel = () => {
                         </div>
                     </div>
 
+                    <div>
+                        <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 500 }}>Late Rescheduling Fee (% of Doctor Fee within 24h)</label>
+                        <input
+                            required
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="1"
+                            value={settings.reschedulingFeePercent !== undefined ? settings.reschedulingFeePercent : 10}
+                            onChange={(e) => setSettings({ ...settings, reschedulingFeePercent: parseFloat(e.target.value) || 0 })}
+                            style={{ width: '100%', padding: '0.75rem', borderRadius: '8px', border: '1px solid #ddd' }}
+                        />
+                    </div>
+
                     <div style={{ paddingTop: '1rem', borderTop: '1px solid #eee' }}>
                         <button type="submit" className="btn btn-primary">
                             <Save size={20} />

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams, useLocation } from 'react-router-dom';
 import { useStripe, useElements, CardElement } from '@stripe/react-stripe-js';
 import { useApp } from '../context/AppContext';
 import { useToast } from '../components/UI/Toast';
@@ -10,9 +10,16 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api
 
 const PaymentPage = () => {
     const { id } = useParams();
+    const [searchParams] = useSearchParams();
+    const location = useLocation();
     const navigate = useNavigate();
-    const { currentUser, state, dispatch, token } = useApp();
+    const { currentUser, state, dispatch, token, refreshData } = useApp();
     const { addToast } = useToast();
+
+    const isRescheduleFee = searchParams.get('mode') === 'reschedule';
+    const rescheduleState = location.state || {};
+    const rescheduleFeeAmount = Number(rescheduleState.feeAmount ?? searchParams.get('feeAmount') ?? 0);
+    const rescheduleNewDate = rescheduleState.newDate ?? searchParams.get('newDate') ?? '';
     
     const stripe = useStripe();
     const elements = useElements();
@@ -36,7 +43,7 @@ const PaymentPage = () => {
                 if (!res.ok) throw new Error('Failed to fetch appointment data');
                 const data = await res.json();
                 
-                if (data.booking_status !== 'pending_payment') {
+                if (!isRescheduleFee && data.booking_status !== 'pending_payment') {
                     addToast('This appointment is already confirmed or cancelled.', 'warning');
                     navigate('/appointments');
                     return;
@@ -55,7 +62,7 @@ const PaymentPage = () => {
         };
         fetchDetails();
         return () => controller.abort();
-    }, [id, navigate, addToast]);
+    }, [id, navigate, addToast, isRescheduleFee]);
 
     useEffect(() => {
         if (state.appointments.length > 0 && appointment) {
@@ -77,6 +84,52 @@ const PaymentPage = () => {
         if (!stripe || !elements || expired) return;
 
         setErrorMsg('');
+
+        if (isRescheduleFee) {
+            setProcessing(true);
+            try {
+                const res = await fetch(`${API_BASE}/payments/create-reschedule-intent`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+                    },
+                    body: JSON.stringify({ appointment_id: id })
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    if (res.status === 410) handleExpire();
+                    else throw new Error(data.error || 'Failed to initiate reschedule fee');
+                    return;
+                }
+
+                const cardElement = elements.getElement(CardElement);
+                const { error, paymentIntent } = await stripe.confirmCardPayment(data.client_secret, {
+                    payment_method: { card: cardElement }
+                });
+
+                if (error) {
+                    setErrorMsg(error.message);
+                    setProcessing(false);
+                } else if (paymentIntent && paymentIntent.status === 'succeeded') {
+                    await fetch(`${API_BASE}/payments/confirm-reschedule`, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                            ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+                        },
+                        body: JSON.stringify({ appointment_id: id, payment_intent_id: paymentIntent.id })
+                    });
+                    await refreshData();
+                    addToast('Rescheduling fee paid! Your appointment has been moved.', 'success');
+                    navigate('/appointments');
+                }
+            } catch (err) {
+                setErrorMsg(err.message);
+                setProcessing(false);
+            }
+            return;
+        }
         
         let amountToPay = 0;
         const totalFee = appointment.total_fee;
@@ -177,10 +230,19 @@ const PaymentPage = () => {
                 )}
 
                 <div style={{ background: 'hsl(var(--surface))', padding: '1.5rem', borderRadius: '12px', marginBottom: '2rem' }}>
-                    <h3 style={{ fontWeight: 600, marginBottom: '1rem' }}>Booking Summary</h3>
+                    <h3 style={{ fontWeight: 600, marginBottom: '1rem' }}>
+                        {isRescheduleFee ? 'Late Reschedule Fee Summary (≤ 24h)' : 'Booking Summary'}
+                    </h3>
                     {doctorName && <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.5rem' }}><User size={18}/> Doctor: Dr. {doctorName}</div>}
-                    {aptDetails && <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.5rem' }}><Calendar size={18}/> Date: {new Date(aptDetails.date).toLocaleString()}</div>}
-                    <div style={{ display: 'flex', gap: '0.5rem', fontWeight: 600 }}><DollarSign size={18}/> Consultation Fee: ₹{appointment.total_fee.toFixed(2)}</div>
+                    {aptDetails && <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.5rem' }}><Calendar size={18}/> {isRescheduleFee ? 'Current Date' : 'Date'}: {new Date(aptDetails.date).toLocaleString()}</div>}
+                    {isRescheduleFee && rescheduleNewDate && (
+                        <div style={{ display: 'flex', gap: '0.5rem', marginBottom: '0.5rem', color: 'hsl(var(--primary))', fontWeight: 600 }}>
+                            <Calendar size={18}/> New Date: {new Date(rescheduleNewDate).toLocaleString()}
+                        </div>
+                    )}
+                    <div style={{ display: 'flex', gap: '0.5rem', fontWeight: 600 }}>
+                        <DollarSign size={18}/> {isRescheduleFee ? `Rescheduling Fee (${state.clinicSettings.reschedulingFeePercent ?? 10}%): ₹${rescheduleFeeAmount.toFixed(2)}` : `Consultation Fee: ₹${appointment.total_fee.toFixed(2)}`}
+                    </div>
                 </div>
 
                 {expired ? (
@@ -190,6 +252,7 @@ const PaymentPage = () => {
                     </div>
                 ) : (
                     <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+                        {!isRescheduleFee && (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
                             <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
                                 <input type="radio" name="paymentOption" value="full" checked={paymentOption === 'full'} onChange={() => setPaymentOption('full')} />
@@ -220,6 +283,7 @@ const PaymentPage = () => {
                                 </div>
                             )}
                         </div>
+                        )}
 
                         <div style={{ border: '1px solid hsl(var(--border))', padding: '1rem', borderRadius: '8px', background: 'hsl(var(--surface))' }}>
                             <CardElement options={{
@@ -237,11 +301,11 @@ const PaymentPage = () => {
                         {errorMsg && <div style={{ color: 'hsl(var(--danger))', fontSize: '0.875rem' }}>{errorMsg}</div>}
 
                         <div className="form-row" style={{ marginTop: '1rem' }}>
-                            <button type="button" onClick={handleCancel} disabled={processing} className="btn" style={{ flex: 1, border: '1px solid currentColor' }}>
-                                Cancel
+                            <button type="button" onClick={isRescheduleFee ? () => navigate('/appointments') : handleCancel} disabled={processing} className="btn" style={{ flex: 1, border: '1px solid currentColor' }}>
+                                {isRescheduleFee ? 'Back' : 'Cancel'}
                             </button>
                             <button type="submit" disabled={!stripe || processing} className="btn btn-primary" style={{ flex: 1 }}>
-                                {processing ? 'Processing...' : 'Pay & Confirm Booking'}
+                                {processing ? 'Processing...' : (isRescheduleFee ? `Pay ₹${rescheduleFeeAmount.toFixed(2)} & Reschedule` : 'Pay & Confirm Booking')}
                             </button>
                         </div>
                     </form>

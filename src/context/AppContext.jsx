@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useReducer, useEffect, useState } from 'react';
+import React, { createContext, useContext, useReducer, useEffect, useState, useCallback } from 'react';
 
 const AppContext = createContext();
 
@@ -54,7 +54,14 @@ const reducer = (state, action) => {
             return {
                 ...state,
                 appointments: state.appointments.map(apt =>
-                    apt.id === action.payload.id ? { ...apt, status: action.payload.status } : apt
+                    apt.id === action.payload.id ? { ...apt, ...action.payload } : apt
+                )
+            };
+        case 'UPDATE_APPOINTMENT':
+            return {
+                ...state,
+                appointments: state.appointments.map(apt =>
+                    apt.id === action.payload.id ? { ...apt, ...action.payload } : apt
                 )
             };
         case 'DELETE_APPOINTMENT':
@@ -76,12 +83,13 @@ export const AppProvider = ({ children }) => {
     const [loading, setLoading] = useState(true);
 
     const [token, setToken] = useState(() => localStorage.getItem('token') || null);
+    const [notifications, setNotifications] = useState([]);
 
-    const authFetch = (url, options = {}) => {
+    const authFetch = useCallback((url, options = {}) => {
         const headers = { ...options.headers };
         if (token) headers['Authorization'] = `Bearer ${token}`;
         return fetch(url, { ...options, headers });
-    };
+    }, [token]);
 
     const fetchData = async (signal) => {
         try {
@@ -124,6 +132,46 @@ export const AppProvider = ({ children }) => {
         fetchData(controller.signal);
         return () => controller.abort();
     }, [token]); // Refetch if token changes
+
+    const fetchNotifications = useCallback(async () => {
+        if (!token) {
+            setNotifications([]);
+            return;
+        }
+        try {
+            const res = await authFetch(`${API_BASE}/notifications`);
+            if (res.ok) {
+                const rows = await res.json();
+                setNotifications(Array.isArray(rows) ? rows : []);
+            }
+        } catch {
+            // Ignore transient polling errors
+        }
+    }, [token, authFetch]);
+
+    useEffect(() => {
+        if (!token) {
+            setNotifications([]);
+            return;
+        }
+        fetchNotifications();
+        const interval = setInterval(fetchNotifications, 30000);
+        return () => clearInterval(interval);
+    }, [token, fetchNotifications]);
+
+    const markNotificationRead = async (id) => {
+        const res = await authFetch(`${API_BASE}/notifications/${id}/read`, { method: 'PUT' });
+        if (res.ok) {
+            setNotifications(prev => prev.map(n => n.id === id ? { ...n, is_read: 1 } : n));
+        }
+    };
+
+    const markAllNotificationsRead = async () => {
+        const res = await authFetch(`${API_BASE}/notifications/read-all`, { method: 'PUT' });
+        if (res.ok) {
+            setNotifications(prev => prev.map(n => ({ ...n, is_read: 1 })));
+        }
+    };
 
     // Async Dispatch Wrapper
     const asyncDispatch = async (action) => {
@@ -202,10 +250,48 @@ export const AppProvider = ({ children }) => {
                     response = await authFetch(`${API_BASE}/appointments/${action.payload.id}/status`, {
                         method: 'PUT',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ status: action.payload.status })
+                        body: JSON.stringify({ status: action.payload.status, reason: action.payload.reason })
                     });
                     data = await response.json();
-                    if (response.ok) dispatch({ type: 'UPDATE_APPOINTMENT_STATUS', payload: data });
+                    if (response.ok) {
+                        dispatch({ type: 'UPDATE_APPOINTMENT_STATUS', payload: data });
+                        fetchNotifications();
+                    }
+                    return data;
+
+                case 'RESCHEDULE_APPOINTMENT':
+                    response = await authFetch(`${API_BASE}/appointments/${action.payload.id}/reschedule`, {
+                        method: 'PUT',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ newDate: action.payload.newDate, reason: action.payload.reason })
+                    });
+                    data = await response.json();
+                    if (response.ok && !data.requiresFee) {
+                        dispatch({ type: 'UPDATE_APPOINTMENT', payload: data });
+                        fetchNotifications();
+                    }
+                    return { ok: response.ok, ...data };
+
+                case 'ACKNOWLEDGE_APPOINTMENT':
+                    response = await authFetch(`${API_BASE}/appointments/${action.payload.id}/acknowledge`, {
+                        method: 'POST'
+                    });
+                    data = await response.json();
+                    if (response.ok) {
+                        dispatch({ type: 'UPDATE_APPOINTMENT', payload: data });
+                        fetchNotifications();
+                    }
+                    return data;
+
+                case 'PATIENT_CANCEL_APPOINTMENT':
+                    response = await authFetch(`${API_BASE}/appointments/${action.payload.id}/patient-cancel`, {
+                        method: 'POST'
+                    });
+                    data = await response.json();
+                    if (response.ok) {
+                        dispatch({ type: 'UPDATE_APPOINTMENT', payload: data });
+                        fetchNotifications();
+                    }
                     return data;
 
                 case 'DELETE_APPOINTMENT':
@@ -292,8 +378,29 @@ export const AppProvider = ({ children }) => {
         localStorage.removeItem('userRole');
     };
 
+    const unreadCount = notifications.filter(n => !n.is_read).length;
+
     return (
-        <AppContext.Provider value={{ state, dispatch: asyncDispatch, loading, darkMode, toggleTheme, userRole, login, logout, currentUser, token }}>
+        <AppContext.Provider value={{
+            state,
+            dispatch: asyncDispatch,
+            loading,
+            darkMode,
+            toggleTheme,
+            userRole,
+            login,
+            logout,
+            currentUser,
+            token,
+            authFetch,
+            API_BASE,
+            refreshData: () => fetchData(),
+            notifications,
+            unreadCount,
+            markNotificationRead,
+            markAllNotificationsRead,
+            refreshNotifications: fetchNotifications
+        }}>
             {!loading ? children : <div style={{ display: 'flex', height: '100vh', alignItems: 'center', justifyContent: 'center' }}>Loading...</div>}
         </AppContext.Provider>
     );
